@@ -1,12 +1,12 @@
 // Ember Canyon — Sunset Ring Race: dossier builder.
 // Copies the playable game and its screenshots into the output directory and
-// writes dossier.json (cover, images, source outline) beside them.
+// writes dossier.json beside them with the vendored make.fun library, so the
+// dossier the gate rebuilds matches this one byte for byte.
 // Run: mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
-import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync,
-         statSync, writeFileSync } from 'node:fs';
-import { dirname, extname, join, relative } from 'node:path';
+import { copyFileSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildDossier, type DossierCaps } from './vendor/makefun-game.ts';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const outDir = process.env.MAKEFUN_OUTPUT_DIR || join(root, 'out');
@@ -21,64 +21,30 @@ function walk(dir: string): string[] {
   return found;
 }
 
-function copyTree(from: string, to: string): string[] {
-  const copied: string[] = [];
+function copyTree(from: string, to: string): number {
+  let copied = 0;
   for (const file of walk(from)) {
     const dest = join(to, relative(from, file));
     mkdirSync(dirname(dest), { recursive: true });
     copyFileSync(file, dest);
-    copied.push(file);
+    copied++;
   }
   return copied;
 }
 
 mkdirSync(outDir, { recursive: true });
-const gameFiles = copyTree(join(root, 'game'), join(outDir, 'game'));
-const shotFiles = copyTree(join(root, 'screenshots'), join(outDir, 'screenshots')).sort();
+const gameCount = copyTree(join(root, 'game'), join(outDir, 'game'));
+const shotCount = copyTree(join(root, 'screenshots'), join(outDir, 'screenshots'));
+if (shotCount < 3 || shotCount > 4) throw new Error(`need 3-4 screenshots, found ${shotCount}`);
 
-const images = shotFiles
-  .filter(f => ['.jpg', '.jpeg', '.png'].includes(extname(f).toLowerCase()))
-  .map(file => {
-    const bytes = readFileSync(file);
-    return {
-      base64: bytes.toString('base64'),
-      media_type: extname(file).toLowerCase() === '.png' ? 'image/png' : 'image/jpeg',
-      name: relative(join(root, 'screenshots'), file),
-      sha256: createHash('sha256').update(bytes).digest('hex'),
-    };
-  });
-
-const sourceBytes = gameFiles.reduce((sum, f) => sum + statSync(f).size, 0);
-const lines: string[] = [
-  '## Game',
-  '',
-  'Ember Canyon — Sunset Ring Race. Chase a rival ghost plane through twelve',
-  'glowing rings and cyan boost gates down a strata canyon at dusk, past a',
-  'stone arch and waterfall, then land on lit runway 07. Chase and cockpit',
-  'cameras, lit instruments, big HUD (altitude, speed, heading, compass,',
-  'score, combo, timer, throttle, hull), course minimap, stall warning,',
-  'wall-strike damage with respawn, particles, speed lines, synthesised audio.',
-  'Keyboard and mouse, static files, no network requests.',
-  '',
-  `Source files: ${gameFiles.length} (${sourceBytes} bytes)`,
-  'Vendored files: 0 (0 bytes)',
-  'Assets: none',
-  `Totals: ${gameFiles.length + 1} files and directories (${sourceBytes} bytes)`,
-  '',
-  '## Sources',
-  '',
-];
-for (const file of gameFiles) {
-  const rel = relative(root, file);
-  const text = readFileSync(file, 'utf8');
-  const lang = extname(file) === '.html' ? 'html' : 'javascript';
-  lines.push(`### ${rel} (${text.split('\n').length} lines, ${statSync(file).size} bytes)`);
-  lines.push('', '```' + lang, text, '```', '');
-}
-if (existsSync(join(root, 'README.md'))) {
-  lines.push('## README', '', readFileSync(join(root, 'README.md'), 'utf8'));
-}
-
-const dossier = { cover: 0, images, schema: 'makefun/dossier/v1', text: lines.join('\n') };
-writeFileSync(join(outDir, 'dossier.json'), JSON.stringify(dossier));
-console.log(`Ember Canyon: game/, screenshots/ and dossier.json written to ${outDir}`);
+// The competition's dossier caps: four screenshots, each at most 256 KiB.
+const caps: DossierCaps = {
+  text_max_bytes: 163840,
+  screenshots: { max: 4, max_bytes: 262144 },
+  game_max_files: 993,
+  game_max_bytes: 50331648,
+  game_path_max_bytes: 1000,
+};
+writeFileSync(join(outDir, 'dossier.json'), buildDossier(outDir, caps));
+console.log(`Ember Canyon: ${gameCount} game files, ${shotCount} screenshots, ` +
+            `dossier.json written to ${outDir}`);
