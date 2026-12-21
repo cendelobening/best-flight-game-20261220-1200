@@ -307,7 +307,8 @@ function drawSky() {
     ctx.lineTo(W + 40, layer.y); ctx.closePath(); ctx.fill();
   }
 }
-const STRATA = [[122, 52, 44], [158, 74, 48], [196, 104, 58], [226, 140, 78], [240, 172, 104]];
+const STRATA = [[104, 44, 42], [134, 58, 46], [164, 78, 50], [194, 104, 58],
+                [222, 136, 76], [242, 170, 102]];
 function drawCanyon() {
   const stepZ = 55, far = camZ + 1850;
   const start = Math.floor(camZ / stepZ) * stepZ;
@@ -330,11 +331,13 @@ function drawCanyon() {
     poly([a.rl, b.rl, b.ol, a.ol], css(fog([86, 44, 58], dz)));
     poly([a.rr, b.rr, b.orr, a.orr], css(fog([78, 40, 54], dz)));
     // strata walls in bands, floor edge up to the rim
-    for (let band = 0; band < 4; band++) {
-      const t0 = band / 4, t1 = (band + 1) / 4;
+    for (let band = 0; band < 6; band++) {
+      const t0 = band / 6, t1 = (band + 1) / 6;
       const at = (p, q, t) => ({ x: lerp(p.x, q.x, t), y: lerp(p.y, q.y, t) });
       const col = STRATA[band % STRATA.length];
-      const shadeL = mixc(col, [60, 24, 40], 0.18), shadeR = mixc(col, [255, 170, 90], 0.14);
+      const vary = (hash(idx * 7 + band * 13) - 0.5) * 0.10;
+      const base = mixc(col, vary > 0 ? [255, 190, 130] : [70, 30, 44], Math.abs(vary));
+      const shadeL = mixc(base, [52, 20, 38], 0.30), shadeR = mixc(base, [255, 176, 96], 0.20);
       poly([at(a.fl, a.rl, t0), at(b.fl, b.rl, t0), at(b.fl, b.rl, t1), at(a.fl, a.rl, t1)],
            css(fog(shadeL, dz)));
       poly([at(a.fr, a.rr, t0), at(b.fr, b.rr, t0), at(b.fr, b.rr, t1), at(a.fr, a.rr, t1)],
@@ -343,7 +346,10 @@ function drawCanyon() {
     // canyon floor and the river catching the sunset
     poly([a.fl, b.fl, b.fr, a.fr], css(fog([96, 54, 48], dz)));
     const river = mixc([255, 176, 92], [150, 70, 120], 0.22 + 0.18 * Math.sin(z * 0.02 + S.t * 2));
-    poly([a.wl, b.wl, b.wr, a.wr], css(fog(river, dz), 0.92));
+    const bankL = { x: a.wl.x - a.wl.s * 7, y: a.wl.y }, bankR = { x: a.wr.x + a.wr.s * 7, y: a.wr.y };
+    const bankLb = { x: b.wl.x - b.wl.s * 7, y: b.wl.y }, bankRb = { x: b.wr.x + b.wr.s * 7, y: b.wr.y };
+    poly([bankL, bankLb, bankRb, bankR], css(fog([214, 156, 102], dz)));
+    poly([a.wl, b.wl, b.wr, a.wr], css(fog(river, dz), 0.94));
     if (idx % 2 === 0) { // sun glints on the water
       ctx.fillStyle = `rgba(255,230,170,${clamp(0.55 - dz / 2400, 0, 0.55)})`;
       const gx = lerp(a.wl.x, a.wr.x, hash(idx * 3.7));
@@ -365,6 +371,16 @@ function drawCanyon() {
       ctx.lineWidth = clamp(a.rl.s * 0.8, 1.2, 4.5);
       ctx.beginPath(); ctx.moveTo(a.rl.x, a.rl.y); ctx.lineTo(b.rl.x, b.rl.y); ctx.stroke();
       ctx.beginPath(); ctx.moveTo(a.rr.x, a.rr.y); ctx.lineTo(b.rr.x, b.rr.y); ctx.stroke();
+      // speckled rock texture across both walls
+      for (let j = 0; j < 7; j++) {
+        const t0 = hash(idx * 41 + j * 17), side = j % 2 ? 1 : -1;
+        const p = side < 0 ? at2(a.fl, a.rl, t0) : at2(a.fr, a.rr, t0);
+        const r = clamp(a.fl.s * (0.7 + hash(idx + j * 3) * 1.3), 0.8, 5);
+        ctx.fillStyle = hash(idx * 3 + j) > 0.5
+          ? `rgba(60,24,36,${clamp(0.42 - dz / 3000, 0.05, 0.42)})`
+          : `rgba(255,214,160,${clamp(0.36 - dz / 3000, 0.04, 0.36)})`;
+        ctx.beginPath(); ctx.ellipse(p.x, p.y, r * 1.7, r, 0.4, 0, TAU); ctx.fill();
+      }
       // boulders strewn on the canyon floor
       for (let j = 0; j < 2; j++) {
         const side = hash(idx * 23 + j * 3) > 0.5 ? 1 : -1;
@@ -590,6 +606,20 @@ function drawPlane(cx, cy, size, bank, paint, ghost) {
   ctx.moveTo(-152 * u, 30 * u); ctx.lineTo(-34 * u, -2 * u); ctx.lineTo(34 * u, -2 * u);
   ctx.lineTo(152 * u, 30 * u); ctx.lineTo(146 * u, 44 * u); ctx.lineTo(30 * u, 24 * u);
   ctx.lineTo(-30 * u, 24 * u); ctx.lineTo(-146 * u, 44 * u); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = 'rgba(70,20,24,0.55)'; ctx.lineWidth = 2.2 * u; ctx.stroke();
+  // wing panel lines and aileron hinges
+  ctx.strokeStyle = 'rgba(90,28,26,0.45)'; ctx.lineWidth = 1.7 * u;
+  for (const side of [-1, 1]) {
+    for (const fx of [52, 88, 122]) {
+      ctx.beginPath();
+      ctx.moveTo(side * fx * u, (fx * 0.16 - 4) * u);
+      ctx.lineTo(side * (fx - 4) * u, (fx * 0.16 + 15) * u);
+      ctx.stroke();
+    }
+    ctx.beginPath();
+    ctx.moveTo(side * 44 * u, 17 * u); ctx.lineTo(side * 140 * u, 38 * u);
+    ctx.stroke();
+  }
   // wing stripes + roundels
   ctx.fillStyle = paint.stripe;
   for (const side of [-1, 1]) {
@@ -623,6 +653,13 @@ function drawPlane(cx, cy, size, bank, paint, ghost) {
   ctx.bezierCurveTo(-8 * u, 78 * u, -15 * u, 58 * u, -20 * u, 26 * u);
   ctx.bezierCurveTo(-27 * u, -26 * u, -24 * u, -70 * u, 0, -86 * u);
   ctx.fill();
+  ctx.strokeStyle = 'rgba(70,20,24,0.5)'; ctx.lineWidth = 2 * u; ctx.stroke();
+  // fuselage panel rings
+  ctx.strokeStyle = 'rgba(90,28,26,0.4)'; ctx.lineWidth = 1.6 * u;
+  for (const fy of [-58, 8, 44]) {
+    ctx.beginPath(); ctx.ellipse(0, fy * u, 19 * u, 5 * u, 0, 0.15, Math.PI - 0.15);
+    ctx.stroke();
+  }
   // cheatline
   ctx.strokeStyle = paint.stripe; ctx.lineWidth = 5 * u;
   ctx.beginPath(); ctx.moveTo(-19 * u, 30 * u);
