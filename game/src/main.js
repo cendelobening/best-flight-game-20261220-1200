@@ -1,1044 +1,1034 @@
-// Dawn Mail Run — Pelita Archipelago
-// A complete original flight game: pilot the mail seaplane "Pelita" at first light,
-// thread twelve glowing harbour rings over a volcanic archipelago, dodge gust fronts
-// and island peaks, then put her down gently on the lighthouse runway before the
-// morning post boat leaves. Pure canvas software-3D, no libraries, no network.
 'use strict';
+/* Ember Canyon — Sunset Ring Race.
+   A complete original flight game in one static page: a hand-written canvas
+   software-3D renderer (strata canyon, river, stone arch, waterfall, mesas,
+   hot-air balloons), chase + cockpit cameras with lit instruments, a rival
+   ghost plane, gold rings and cyan boost gates, combo scoring, stall and
+   wall-strike damage with respawn, a mesa-top runway finish, minimap,
+   particles, speed lines and synthesised engine / wind / chime audio.
+   No libraries, no network requests, no build step. */
 
-const canvas = document.getElementById('game');
-const ctx = canvas.getContext('2d');
-const statusEl = document.getElementById('status');
-const params = new URLSearchParams(location.search);
-const SHOT = params.get('shot') || '';
-let W = 0, H = 0, DPR = 1;
-function resize() {
-  DPR = Math.min(window.devicePixelRatio || 1, 2);
-  W = window.innerWidth; H = window.innerHeight;
-  canvas.width = Math.round(W * DPR); canvas.height = Math.round(H * DPR);
-  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
-}
-window.addEventListener('resize', resize); resize();
-
+const cv = document.getElementById('game');
+const ctx = cv.getContext('2d');
+const W = 1280, H = 720;
 const TAU = Math.PI * 2;
 const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
 const lerp = (a, b, t) => a + (b - a) * t;
-const wrapAngle = a => { while (a > Math.PI) a -= TAU; while (a < -Math.PI) a += TAU; return a; };
-function hash(x, z) { const s = Math.sin(x * 127.1 + z * 311.7) * 43758.5453; return s - Math.floor(s); }
-function smoothNoise(x, z) {
-  const xi = Math.floor(x), zi = Math.floor(z), xf = x - xi, zf = z - zi;
-  const u = xf * xf * (3 - 2 * xf), v = zf * zf * (3 - 2 * zf);
-  return lerp(lerp(hash(xi, zi), hash(xi + 1, zi), u), lerp(hash(xi, zi + 1), hash(xi + 1, zi + 1), u), v);
+const fract = v => v - Math.floor(v);
+const hash = n => fract(Math.sin(n * 127.1 + 311.7) * 43758.5453);
+function mixc(c1, c2, t) {
+  return [Math.round(lerp(c1[0], c2[0], t)), Math.round(lerp(c1[1], c2[1], t)),
+          Math.round(lerp(c1[2], c2[2], t))];
 }
+const css = (c, a) => a === undefined ? `rgb(${c[0]},${c[1]},${c[2]})`
+                                      : `rgba(${c[0]},${c[1]},${c[2]},${a})`;
+const HAZE = [246, 150, 96];
 
-// ---------- the archipelago ----------
-// Islands are gaussian humps; one is a steep volcano with a glowing crater.
-const ISLANDS = [
-  { x: 0,     z: 700,   r: 520, h: 46,  name: 'Pelita Harbour' },   // home island + runway
-  { x: -950,  z: 1500,  r: 620, h: 150, name: 'Gunung Api', volcano: true },
-  { x: 1050,  z: 1650,  r: 560, h: 82,  name: 'Turtleback' },
-  { x: -420,  z: 2550,  r: 700, h: 104, name: 'Frangipani' },
-  { x: 1250,  z: 2900,  r: 640, h: 66,  name: 'Coconut Cay' },
-  { x: -1500, z: 3300,  r: 760, h: 128, name: 'Widow Peak' },
-  { x: 350,   z: 3750,  r: 820, h: 92,  name: 'Market Island' },
-  { x: 1750,  z: 4300,  r: 700, h: 118, name: 'Sail Rock' },
-  { x: -900,  z: 4700,  r: 900, h: 74,  name: 'Low Lantern' },
-  { x: 500,   z: 5450,  r: 980, h: 138, name: 'Far Meridian' },
-  { x: -2100, z: 900,   r: 640, h: 58,  name: 'West Reef' },
-  { x: 2300,  z: 700,   r: 720, h: 70,  name: 'East Reef' },
-];
-const RUNWAY = { x: 0, z: 700, heading: 0, length: 560, width: 64 }; // runs north on Pelita Harbour
-
-function terrainHeight(x, z) {
-  let h = -14;
-  for (const isle of ISLANDS) {
-    const dx = x - isle.x, dz = z - isle.z;
-    const d2 = (dx * dx + dz * dz) / (isle.r * isle.r);
-    if (d2 > 4) continue;
-    let v = isle.h * Math.exp(-d2 * 1.65);
-    if (isle.volcano) v += 120 * Math.exp(-d2 * 7.5) - 26 * Math.exp(-d2 * 60); // cone + crater dip
-    h = Math.max(h, v - 12);
-  }
-  if (h > -6) h += (smoothNoise(x / 190, z / 190) - 0.5) * 22 * clamp(h / 60, 0, 1)
-                 + (smoothNoise(x / 55, z / 55) - 0.5) * 5 * clamp(h / 40, 0, 1);
-  // Flatten the runway strip so a landing is fair.
-  const rx = Math.abs(x - RUNWAY.x), rz = Math.abs(z - RUNWAY.z);
-  if (rx < 150 && rz < 430) {
-    const t = clamp(1 - Math.max(rx / 150, rz / 430), 0, 1);
-    h = lerp(h, 7, Math.min(1, t * 2.2));
-  }
-  return h;
+/* ---------------- course ---------------- */
+const RINGS = [];
+for (let i = 0; i < 12; i++) {
+  RINGS.push({
+    i, z: 520 + i * 390,
+    x: Math.sin(i * 1.35) * 38,
+    y: 52 + Math.sin(i * 2.1 + 0.6) * 20,
+    r: (i % 4 === 3) ? 21 : 26,          // every 4th gate is a boost gate
+    boost: i % 4 === 3,
+  });
 }
+const RUNWAY_Z = 5380, COURSE_END = 5920, ARCH_Z = 2620;
+const canyonHalf = z => 96 + 34 * Math.sin(z * 0.0016 + 0.8) + 16 * Math.sin(z * 0.0043);
+const rimY = z => 64 + 14 * Math.sin(z * 0.0011 + 2.0) + 7 * Math.sin(z * 0.005);
 
-// The mail course: twelve rings threading the islands, then home to the runway.
-const COURSE = [
-  [0, 150, 1350], [-520, 185, 1850], [-980, 265, 2350], [-430, 205, 2850],
-  [420, 165, 3050], [1180, 195, 3300], [760, 250, 3950], [-60, 215, 4200],
-  [-880, 185, 4550], [-380, 240, 5150], [520, 205, 5350], [240, 150, 4600],
-];
-const rings = COURSE.map((c, i) => {
-  const prev = COURSE[Math.max(0, i - 1)], next = COURSE[Math.min(COURSE.length - 1, i + 1)];
-  const dx = next[0] - prev[0], dz = next[2] - prev[2], m = Math.hypot(dx, dz) || 1;
-  return { x: c[0], y: c[1], z: c[2], dx: dx / m, dz: dz / m, r: 46, done: false, id: i + 1 };
-});
-
-// Deterministic scenery: palms, houses, boats, clouds, birds.
-const trees = [], houses = [], boats = [], clouds = [];
-for (let i = 0; i < 2600 && trees.length < 520; i++) {
-  const isle = ISLANDS[Math.floor(hash(i, 7) * ISLANDS.length)];
-  const a = hash(i, 11) * TAU, d = Math.sqrt(hash(i, 13)) * isle.r * 0.92;
-  const x = isle.x + Math.cos(a) * d, z = isle.z + Math.sin(a) * d;
-  const y = terrainHeight(x, z);
-  if (y > 4 && y < 95) trees.push({ x, y, z, s: 0.7 + hash(i, 17) * 0.9, lean: hash(i, 19) - 0.5 });
-}
-for (let i = 0; i < 90; i++) {
-  const isle = ISLANDS[i % 4 === 0 ? 0 : 2 + (i % 8)];
-  const a = hash(i, 23) * TAU, d = isle.r * (0.35 + hash(i, 29) * 0.45);
-  const x = isle.x + Math.cos(a) * d, z = isle.z + Math.sin(a) * d, y = terrainHeight(x, z);
-  if (y > 3 && y < 55 && Math.abs(x) > 90) houses.push({ x, y, z, hue: hash(i, 31), rot: hash(i, 37) * TAU });
-}
-for (let i = 0; i < 26; i++) {
-  const x = (hash(i, 41) - 0.5) * 5200, z = 300 + hash(i, 43) * 5400;
-  if (terrainHeight(x, z) < -4) boats.push({ x, z, rot: hash(i, 47) * TAU, sail: hash(i, 53) > 0.4 });
-}
-for (let i = 0; i < 70; i++) clouds.push({
-  x: (hash(i, 59) - 0.5) * 7000, y: 330 + hash(i, 61) * 260, z: hash(i, 67) * 7000 - 600,
-  s: 90 + hash(i, 71) * 190, drift: 1.5 + hash(i, 73) * 3,
-});
-
-// ---------- state ----------
-const plane = { x: 0, y: 150, z: 250, heading: 0, pitch: 0.02, roll: 0, speed: 62, throttle: 0.72, vy: 0 };
-const game = {
-  mode: SHOT ? 'play' : 'title', // title | play | paused | won | crashed | help
-  score: 0, combo: 0, bestCombo: 0, ringIndex: 0, timeLeft: 300, elapsed: 0,
-  hull: 100, message: '', messageT: 0, popups: [], camera: 'chase',
-  wind: 4, windDir: 0.7, gust: 0, landed: false, muted: false, shake: 0,
-  mailDelivered: 0, nearMisses: 0,
+/* ---------------- state ---------------- */
+const S = {
+  mode: 'title',            // title | play | pause | crash | finish
+  t: 0, raceT: 0, cam: 'chase',
+  x: 0, y: 56, z: 60, vx: 0, vy: 0, bank: 0, pitch: 0,
+  speed: 92, throttle: 0.72, boostT: 0,
+  ring: 0, score: 0, combo: 1, bestCombo: 1, hull: 3,
+  rivalZ: 260, rivalX: 10, rivalY: 58,
+  msg: '', msgT: 0, popup: '', popupT: 0, shake: 0, flash: 0,
+  particles: [], popups: [], keys: {}, drag: null, muted: false,
+  shot: 0, stall: false, finished: false, landMsg: '',
 };
-const keys = {};
-let mouseSteer = null, particles = [], tGlobal = 0, lastTs = 0;
+let iSeed = 7;
+const params = new URLSearchParams(location.search);
+if (params.get('shot')) setupShot(parseInt(params.get('shot'), 10) || 1);
 
-function resetGame() {
-  plane.x = 0; plane.y = 150; plane.z = 250; plane.heading = 0;
-  plane.pitch = 0.02; plane.roll = 0; plane.speed = 62; plane.throttle = 0.72; plane.vy = 0;
-  game.score = 0; game.combo = 0; game.bestCombo = 0; game.ringIndex = 0;
-  game.timeLeft = 300; game.elapsed = 0; game.hull = 100; game.landed = false;
-  game.mailDelivered = 0; game.nearMisses = 0; game.popups = []; particles = [];
-  rings.forEach(r => r.done = false);
-  say('Thread the gold ring — the post boat sails in five minutes!');
+function reset() {
+  Object.assign(S, { mode: 'play', raceT: 0, x: 0, y: 56, z: 60, vx: 0, vy: 0,
+    bank: 0, pitch: 0, speed: 92, throttle: 0.72, boostT: 0, ring: 0, score: 0,
+    combo: 1, bestCombo: 1, hull: 3, rivalZ: 300, msg: 'CHASE THE GOLD RINGS!',
+    msgT: 3, shake: 0, flash: 0, particles: [], popups: [], finished: false });
 }
-function say(text) { game.message = text; game.messageT = 4.2; statusEl.textContent = text; }
-function popup(text, color) { game.popups.push({ text, color: color || '#ffe9a8', t: 0 }); }
-
-// Screenshot presets: real gameplay states, posed for the cover shots.
-function poseShot() {
-  if (SHOT === '1') { // chase view, gold ring + harbour ahead at dawn
-    plane.x = -60; plane.y = 172; plane.z = 600; plane.heading = 0.06; plane.roll = -0.16;
-    plane.pitch = 0.03; plane.speed = 68; game.camera = 'chase'; game.ringIndex = 0;
-    game.score = 1250; game.combo = 2; game.elapsed = 38; game.timeLeft = 262;
-  } else if (SHOT === '2') { // cockpit view toward the volcano
-    plane.x = -150; plane.y = 268; plane.z = 1520; plane.heading = -1.18; plane.roll = 0.18;
-    plane.pitch = 0.04; plane.speed = 74; game.camera = 'cockpit'; game.ringIndex = 1;
-    rings[0].done = true; game.score = 2100; game.combo = 2;
-    game.elapsed = 96; game.timeLeft = 204;
-  } else if (SHOT === '3') { // banking home over the harbour, runway + lighthouse ahead
-    plane.x = 230; plane.y = 128; plane.z = -260; plane.heading = -0.24; plane.roll = -0.30;
-    plane.pitch = -0.04; plane.speed = 58; game.camera = 'chase'; game.ringIndex = 12;
-    rings.forEach(r => r.done = true); game.score = 9850; game.combo = 6;
-    game.elapsed = 231; game.timeLeft = 69; game.mailDelivered = 12;
-  } else if (SHOT === '4') { // low over the sea, spray off the floats, boats below
-    plane.x = 620; plane.y = 46; plane.z = 2280; plane.heading = 0.5; plane.roll = 0.3;
-    plane.pitch = 0.06; plane.speed = 82; game.camera = 'chase'; game.ringIndex = 4;
-    rings.slice(0, 4).forEach(r => r.done = true); game.score = 5600; game.combo = 4;
-    game.elapsed = 150; game.timeLeft = 150;
-  }
-  if (SHOT) { game.mode = 'play'; say(game.ringIndex >= 12 ? 'All mail delivered — bring her home to the runway!' : 'Ring ' + (game.ringIndex + 1) + ' of 12 — follow the gold beacon'); }
+function setupShot(n) {
+  S.shot = n; S.mode = 'play';
+  const poses = {
+    1: { z: 716, x: -4, y: 50, bank: -0.30, vx: -17, speed: 128, ring: 1, score: 12450,
+         combo: 4, raceT: 38.4, boostT: 1.6, cam: 'chase', rivalZ: 856,
+         rivalX: 16, rivalY: 63, msg: 'RING 2 — CATCH THE RIVAL', popup: '+850  CENTRE!' },
+    2: { z: 1466, x: -22, y: 55, bank: 0.20, vx: 11, speed: 104, ring: 3, score: 19800,
+         combo: 5, raceT: 71.2, boostT: 0, cam: 'cockpit', rivalZ: 1608,
+         rivalX: 26, rivalY: 70, msg: 'RING 4 — THREAD IT', popup: '+620' },
+    3: { z: 2318, x: -8, y: 27, bank: 0.44, vx: 24, speed: 146, ring: 5, score: 31750,
+         combo: 7, raceT: 104.6, boostT: 2.2, cam: 'chase', rivalZ: 2536,
+         rivalX: 30, rivalY: 40, msg: 'THREAD THE STONE ARCH', popup: '+1200  COMBO x7' },
+    4: { z: 5206, x: -5, y: 31, bank: -0.08, vx: -4, speed: 84, ring: 12, score: 48900,
+         combo: 6, raceT: 168.9, boostT: 0, cam: 'chase', rivalZ: 5342,
+         rivalX: 36, rivalY: 42, msg: 'FINAL APPROACH — RUNWAY 07', popup: 'GEAR DOWN · 84 KT' },
+  };
+  Object.assign(S, poses[n] || poses[1]);
+  S.t = n * 1.73; S.msgT = 99; S.popupT = 99; S.hull = 3; S.throttle = 0.86;
+  for (let i = 0; i < 90; i++) spawnParticle(true);
+}
+function spawnParticle(seed) {
+  const back = seed ? hash(iSeed++) * 130 : 0;
+  S.particles.push({
+    x: S.x + (hash(iSeed++) - 0.5) * 7, y: S.y - 1 + (hash(iSeed++) - 0.5) * 3,
+    z: S.z - back, vx: (hash(iSeed++) - 0.5) * 6, vy: -2 - hash(iSeed++) * 5,
+    life: 0.5 + hash(iSeed++) * 0.9, max: 1.4, kind: S.boostT > 0 ? 'flame' : 'smoke',
+  });
 }
 
-// ---------- sound (synthesised, starts on first input) ----------
-let audio = null, engineOsc = null, engineGain = null, windGain = null;
-function initAudio() {
-  if (audio || game.muted) return;
+/* ---------------- audio (synthesised, starts on first input) ---------------- */
+let AC = null, engOsc = null, engGain = null, windGain = null;
+function audioInit() {
+  if (AC || S.muted) return;
   try {
-    audio = new (window.AudioContext || window.webkitAudioContext)();
-    engineOsc = audio.createOscillator(); engineOsc.type = 'sawtooth'; engineOsc.frequency.value = 72;
-    const lp = audio.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 420;
-    engineGain = audio.createGain(); engineGain.gain.value = 0.0;
-    engineOsc.connect(lp).connect(engineGain).connect(audio.destination); engineOsc.start();
-    const len = audio.sampleRate, buf = audio.createBuffer(1, len, audio.sampleRate);
-    const data = buf.getChannelData(0);
-    for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
-    const noise = audio.createBufferSource(); noise.buffer = buf; noise.loop = true;
-    const bp = audio.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 900;
-    windGain = audio.createGain(); windGain.gain.value = 0.0;
-    noise.connect(bp).connect(windGain).connect(audio.destination); noise.start();
-  } catch (e) { audio = null; }
+    AC = new (window.AudioContext || window.webkitAudioContext)();
+    engOsc = AC.createOscillator(); engOsc.type = 'sawtooth';
+    const f = AC.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = 420;
+    engGain = AC.createGain(); engGain.gain.value = 0.0;
+    engOsc.connect(f).connect(engGain).connect(AC.destination); engOsc.start();
+    const len = AC.sampleRate * 2, buf = AC.createBuffer(1, len, AC.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+    const src = AC.createBufferSource(); src.buffer = buf; src.loop = true;
+    const wf = AC.createBiquadFilter(); wf.type = 'bandpass'; wf.frequency.value = 700;
+    windGain = AC.createGain(); windGain.gain.value = 0.0;
+    src.connect(wf).connect(windGain).connect(AC.destination); src.start();
+  } catch (e) { AC = null; }
 }
 function chime(freq, dur, vol) {
-  if (!audio || game.muted) return;
-  const o = audio.createOscillator(), g = audio.createGain();
+  if (!AC || S.muted) return;
+  const o = AC.createOscillator(), g = AC.createGain();
   o.type = 'sine'; o.frequency.value = freq;
-  g.gain.setValueAtTime(vol || 0.12, audio.currentTime);
-  g.gain.exponentialRampToValueAtTime(0.0001, audio.currentTime + (dur || 0.5));
-  o.connect(g).connect(audio.destination); o.start(); o.stop(audio.currentTime + (dur || 0.5));
+  g.gain.setValueAtTime(vol || 0.16, AC.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, AC.currentTime + (dur || 0.5));
+  o.connect(g).connect(AC.destination); o.start(); o.stop(AC.currentTime + (dur || 0.5));
 }
-function fanfare() { [523, 659, 784, 1047].forEach((f, i) => setTimeout(() => chime(f, 0.7, 0.13), i * 130)); }
 
-// ---------- input ----------
-window.addEventListener('keydown', e => {
-  keys[e.code] = true; initAudio();
-  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) e.preventDefault();
-  if (e.code === 'Enter' && (game.mode === 'title' || game.mode === 'won' || game.mode === 'crashed')) { resetGame(); game.mode = 'play'; }
-  if (e.code === 'KeyR' && game.mode !== 'title') { resetGame(); game.mode = 'play'; }
-  if (e.code === 'KeyP' && (game.mode === 'play' || game.mode === 'paused')) game.mode = game.mode === 'play' ? 'paused' : 'play';
-  if (e.code === 'KeyH') game.mode = game.mode === 'help' ? 'play' : 'help';
-  if (e.code === 'KeyC') { game.camera = game.camera === 'chase' ? 'cockpit' : 'chase'; say(game.camera === 'cockpit' ? 'Cockpit view' : 'Chase view'); }
-  if (e.code === 'KeyM') { game.muted = !game.muted; say(game.muted ? 'Sound off' : 'Sound on'); if (!game.muted) initAudio(); }
+/* ---------------- input ---------------- */
+addEventListener('keydown', e => {
+  audioInit();
+  const k = e.key.toLowerCase();
+  S.keys[k] = true;
+  if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(k)) e.preventDefault();
+  if (k === 'enter' && S.mode !== 'play') reset();
+  if (k === 'r') reset();
+  if (k === 'c') S.cam = S.cam === 'chase' ? 'cockpit' : 'chase';
+  if (k === 'p') S.mode = S.mode === 'pause' ? 'play' : (S.mode === 'play' ? 'pause' : S.mode);
+  if (k === 'm') { S.muted = !S.muted; if (engGain) engGain.gain.value = 0; }
+  if (k === 'h') { S.msg = 'ARROWS STEER · SHIFT THROTTLE · SPACE BOOST · C CAMERA'; S.msgT = 4; }
 });
-window.addEventListener('keyup', e => keys[e.code] = false);
-canvas.addEventListener('pointermove', e => {
-  if (e.buttons) mouseSteer = { x: (e.clientX / W - 0.5) * 2, y: (e.clientY / H - 0.5) * 2 };
+addEventListener('keyup', e => { S.keys[e.key.toLowerCase()] = false; });
+cv.addEventListener('pointerdown', e => { audioInit(); S.drag = { x: e.clientX, y: e.clientY };
+  if (S.mode === 'title' || S.mode === 'finish') reset(); });
+addEventListener('pointermove', e => {
+  if (!S.drag) return;
+  S.vx += (e.clientX - S.drag.x) * 0.012;
+  S.vy -= (e.clientY - S.drag.y) * 0.010;
+  S.drag = { x: e.clientX, y: e.clientY };
 });
-canvas.addEventListener('pointerdown', e => {
-  initAudio();
-  if (game.mode === 'title' || game.mode === 'won' || game.mode === 'crashed') { resetGame(); game.mode = 'play'; }
-  mouseSteer = { x: (e.clientX / W - 0.5) * 2, y: (e.clientY / H - 0.5) * 2 };
-});
-canvas.addEventListener('pointerup', () => mouseSteer = null);
+addEventListener('pointerup', () => { S.drag = null; });
 
-// ---------- simulation ----------
+/* ---------------- simulation ---------------- */
+function say(m, t) { S.msg = m; S.msgT = t || 2.6; }
+function addScore(n, label) {
+  S.score += n;
+  S.popups.push({ text: `+${n}  ${label || ''}`.trim(), t: 0 });
+  if (S.popups.length > 4) S.popups.shift();
+}
+function crash(why) {
+  S.hull--; S.flash = 0.7; S.shake = 16; S.combo = 1;
+  chime(90, 0.7, 0.3);
+  if (S.hull <= 0) { S.mode = 'finish'; S.finished = false;
+    S.landMsg = 'EMBER IS DOWN IN THE CANYON — PRESS R TO FLY AGAIN'; return; }
+  const r = RINGS[Math.max(0, S.ring - 1)];
+  S.z = Math.max(60, (r ? r.z : 200) - 260); S.x = r ? r.x * 0.5 : 0;
+  S.y = 62; S.vx = 0; S.vy = 0; S.speed = 88;
+  say(`${why} — HULL ${S.hull}/3 · BACK AT RING ${S.ring + 1}`, 3.4);
+}
 function step(dt) {
-  if (game.mode !== 'play') return;
-  game.elapsed += dt; game.timeLeft -= dt;
-  if (game.timeLeft <= 0) { game.timeLeft = 0; game.mode = 'crashed'; say('The post boat sailed without you.'); return; }
-  game.messageT = Math.max(0, game.messageT - dt);
-  game.shake = Math.max(0, game.shake - dt * 2.2);
-  game.popups = game.popups.filter(p => (p.t += dt) < 1.8);
-
-  // Gust fronts wander with time and altitude.
-  game.gust = Math.sin(game.elapsed * 0.35) * Math.sin(game.elapsed * 0.13 + 2) * 7;
-  game.wind = 4 + Math.abs(game.gust);
-
-  // Controls: roll banks into a turn, pitch climbs/dives, throttle sets power.
-  let rollIn = 0, pitchIn = 0;
-  if (keys.ArrowLeft || keys.KeyA) rollIn -= 1;
-  if (keys.ArrowRight || keys.KeyD) rollIn += 1;
-  if (keys.ArrowUp || keys.KeyW) pitchIn -= 1;    // push nose down, like a stick
-  if (keys.ArrowDown || keys.KeyS) pitchIn += 1;  // pull back to climb
-  if (mouseSteer) { rollIn += mouseSteer.x * 1.4; pitchIn += -mouseSteer.y * 1.2; }
-  if (keys.ShiftLeft || keys.ShiftRight || keys.Equal) plane.throttle = clamp(plane.throttle + dt * 0.55, 0, 1);
-  if (keys.ControlLeft || keys.ControlRight || keys.Minus) plane.throttle = clamp(plane.throttle - dt * 0.55, 0, 1);
-  if (keys.Space) plane.throttle = clamp(plane.throttle + dt * 0.9, 0, 1);
-
-  const targetRoll = clamp(rollIn, -1, 1) * 1.05;
-  plane.roll += (targetRoll - plane.roll) * Math.min(1, dt * 3.2);
-  plane.pitch = clamp(plane.pitch + pitchIn * dt * 0.85 - plane.pitch * dt * 0.55, -0.62, 0.62);
-  plane.heading = wrapAngle(plane.heading + Math.sin(plane.roll) * dt * 0.85 * clamp(plane.speed / 60, 0.5, 1.3));
-
-  // Energy: engine vs drag vs gravity along the flight path; stall below 34 kt-ish.
-  const thrust = plane.throttle * 26;
-  const drag = 0.0042 * plane.speed * plane.speed + Math.abs(plane.roll) * 3.2;
-  plane.speed = clamp(plane.speed + (thrust - drag - Math.sin(plane.pitch) * 30) * dt, 12, 118);
-  const stalled = plane.speed < 34;
-  const liftSink = stalled ? -16 : 0;
-  plane.vy = Math.sin(plane.pitch) * plane.speed * 0.92 + liftSink + game.gust * 0.35;
-  const fx = Math.sin(plane.heading), fz = Math.cos(plane.heading);
-  plane.x += (fx * plane.speed * Math.cos(plane.pitch) + Math.sin(game.windDir) * game.wind * 0.35) * dt;
-  plane.z += (fz * plane.speed * Math.cos(plane.pitch) + Math.cos(game.windDir) * game.wind * 0.35) * dt;
-  plane.y += plane.vy * dt;
-  plane.y = Math.min(plane.y, 620);
-  if (stalled && game.messageT <= 0) say('STALL — nose down, add power!');
-
-  // Exhaust puffs + float spray when skimming the sea.
-  if (Math.random() < 0.75) particles.push({ x: plane.x - fx * 14, y: plane.y - 1, z: plane.z - fz * 14, vx: -fx * 6, vy: 1.5, vz: -fz * 6, t: 0, kind: 'puff' });
-  const ground = terrainHeight(plane.x, plane.z);
-  if (plane.y < 16 && ground < 0 && plane.speed > 40)
-    for (let i = 0; i < 3; i++) particles.push({ x: plane.x + (Math.random() - 0.5) * 16, y: 1, z: plane.z + (Math.random() - 0.5) * 16, vx: -fx * 14, vy: 7 + Math.random() * 6, vz: -fz * 14, t: 0, kind: 'spray' });
-  particles = particles.filter(p => { p.t += dt; p.x += p.vx * dt; p.y += p.vy * dt; p.z += p.vz * dt; return p.t < 1.4; });
-
-  // Ring capture: pass within the hoop of the current ring.
-  const ring = rings[game.ringIndex];
-  if (ring) {
-    const dx = plane.x - ring.x, dy = plane.y - ring.y, dz = plane.z - ring.z;
-    const along = dx * ring.dx + dz * ring.dz;
-    const radial = Math.hypot(dx - ring.dx * along, dy, dz - ring.dz * along);
-    if (Math.abs(along) < 26 && radial < ring.r) {
-      ring.done = true; game.ringIndex++; game.mailDelivered++;
-      game.combo++; game.bestCombo = Math.max(game.bestCombo, game.combo);
-      const centreBonus = Math.round((1 - radial / ring.r) * 250);
-      const gained = 500 + centreBonus + game.combo * 60 + Math.round(plane.speed);
-      game.score += gained;
-      popup('+' + gained + (centreBonus > 180 ? '  DEAD CENTRE!' : '  Ring ' + ring.id + ' delivered'), '#ffe9a8');
-      chime(660 + game.combo * 60, 0.55, 0.13); setTimeout(() => chime(990 + game.combo * 60, 0.5, 0.1), 90);
-      burst(ring.x, ring.y, ring.z, 'spark');
-      if (game.ringIndex >= rings.length) { say('All twelve delivered — land on the harbour runway to finish!'); fanfare(); }
-      else say('Ring ' + (game.ringIndex + 1) + ' of 12 ahead — ' + ISLANDS[Math.min(ISLANDS.length - 1, game.ringIndex)].name + ' bearing');
-    } else if (Math.abs(along) < 10 && radial >= ring.r && radial < ring.r + 34) {
-      game.nearMisses++; game.combo = 0; popup('So close — circle back!', '#ffb3a0'); chime(220, 0.4, 0.1);
-    }
-  }
-
-  // Landing / crashing.
-  const onRunway = Math.abs(plane.x - RUNWAY.x) < RUNWAY.width && Math.abs(plane.z - RUNWAY.z) < RUNWAY.length / 2;
-  const deckY = onRunway ? 8 : Math.max(ground, 0);
-  if (plane.y <= deckY + 4) {
-    const gentle = plane.vy > -9 && plane.speed < 52 && Math.abs(plane.roll) < 0.35;
-    if (onRunway && gentle && game.ringIndex >= rings.length) {
-      game.landed = true; game.mode = 'won';
-      game.score += Math.round(game.timeLeft) * 12 + Math.round(game.hull) * 8;
-      say('Touchdown! The morning post is away.'); fanfare();
-    } else if (onRunway && gentle) {
-      plane.y = deckY + 4; plane.vy = 0; plane.speed = Math.max(plane.speed - dt * 22, 0);
-      if (game.messageT <= 0) say('Not yet — ' + (rings.length - game.ringIndex) + ' rings still carry mail. Throttle up and climb!');
-      if (plane.speed > 46) plane.y += dt * 9; // rotate back into the air
-    } else if (ground < 0 && gentle && plane.speed < 44) {
-      plane.y = 4; plane.vy = 0; plane.speed = Math.max(plane.speed - dt * 14, 0); // floatplane water landing
-      if (game.messageT <= 0) say('Down on the floats. Full throttle to take off again.');
-      if (plane.speed > 44) plane.y += dt * 8;
+  S.t += dt;
+  if (S.msgT > 0) S.msgT -= dt;
+  if (S.flash > 0) S.flash -= dt;
+  if (S.shake > 0) S.shake = Math.max(0, S.shake - dt * 26);
+  for (const p of S.particles) { p.life -= dt; p.x += p.vx * dt; p.y += p.vy * dt; }
+  S.particles = S.particles.filter(p => p.life > 0);
+  for (const p of S.popups) p.t += dt;
+  S.popups = S.popups.filter(p => p.t < 1.9);
+  if (S.mode !== 'play') return;
+  S.raceT += dt;
+  const k = S.keys;
+  const bankIn = (k['arrowleft'] || k['a'] ? -1 : 0) + (k['arrowright'] || k['d'] ? 1 : 0);
+  const pitchIn = (k['arrowdown'] || k['s'] ? 1 : 0) + (k['arrowup'] || k['w'] ? -1 : 0);
+  S.bank = lerp(S.bank, bankIn * 0.85, 1 - Math.pow(0.0018, dt));
+  S.pitch = lerp(S.pitch, pitchIn, 1 - Math.pow(0.002, dt));
+  if (k['shift']) S.throttle = clamp(S.throttle + dt * 0.55, 0.15, 1);
+  if (k['control']) S.throttle = clamp(S.throttle - dt * 0.55, 0.15, 1);
+  if (k[' '] && S.boostT <= 0) { S.boostT = 1.4; chime(240, 0.4, 0.12); }
+  if (S.boostT > 0) S.boostT -= dt;
+  const target = 46 + S.throttle * 78 + (S.boostT > 0 ? 42 : 0) - S.pitch * 13;
+  S.speed = lerp(S.speed, target, 1 - Math.pow(0.12, dt));
+  S.stall = S.speed < 58;
+  S.vx = lerp(S.vx, S.bank * S.speed * 0.42, 1 - Math.pow(0.01, dt));
+  S.vy = lerp(S.vy, S.pitch * 30 - (S.stall ? 26 : 0), 1 - Math.pow(0.01, dt));
+  const prevZ = S.z;
+  S.x += S.vx * dt; S.y += S.vy * dt; S.z += S.speed * dt * 0.62;
+  S.y = clamp(S.y, 4, 150);
+  if (S.y <= 5 && S.z < RUNWAY_Z - 200) { crash('RIVER STRIKE'); return; }
+  const half = canyonHalf(S.z);
+  if (Math.abs(S.x) > half * 0.92 && S.y < rimY(S.z) + 4) { crash('CANYON WALL'); return; }
+  S.x = clamp(S.x, -190, 190);
+  // rival ghost: steady pace with a gentle rubber band so it stays in sight
+  const rivalSpeed = 57 + Math.sin(S.t * 0.35) * 4 + clamp((S.z - S.rivalZ) * 0.012, -7, 9);
+  S.rivalZ += rivalSpeed * dt;
+  const rr = RINGS[clamp(Math.floor((S.rivalZ - 520) / 390), 0, 11)];
+  S.rivalX = lerp(S.rivalX, rr.x + Math.sin(S.t * 0.8) * 9, dt * 0.8);
+  S.rivalY = lerp(S.rivalY, rr.y + Math.cos(S.t * 0.63) * 6, dt * 0.8);
+  // ring crossing
+  const ring = RINGS[S.ring];
+  if (ring && prevZ < ring.z && S.z >= ring.z) {
+    const d = Math.hypot(S.x - ring.x, S.y - ring.y);
+    if (d < ring.r) {
+      const centre = d < ring.r * 0.38;
+      S.combo = Math.min(9, S.combo + 1); S.bestCombo = Math.max(S.bestCombo, S.combo);
+      addScore(Math.round((ring.boost ? 500 : 380) * S.combo * (centre ? 1.6 : 1) +
+        S.speed * 2), centre ? 'CENTRE!' : ring.boost ? 'BOOST GATE' : 'RING');
+      if (ring.boost) { S.boostT = 2.4; say('BOOST GATE — FULL BURN!', 2.2); }
+      else say(`RING ${S.ring + 1} OF 12`, 1.8);
+      chime(ring.boost ? 880 : 660, 0.55, 0.18); chime(990, 0.7, 0.12);
+      for (let i = 0; i < 46; i++) {
+        const a = hash(iSeed++) * TAU;
+        S.particles.push({ x: ring.x + Math.cos(a) * ring.r * 0.7,
+          y: ring.y + Math.sin(a) * ring.r * 0.7, z: ring.z,
+          vx: Math.cos(a) * 22, vy: Math.sin(a) * 22, life: 1.1, max: 1.1, kind: 'spark' });
+      }
+      S.ring++;
+      if (S.ring >= 12) say('ALL RINGS — LAND ON RUNWAY 07', 4);
     } else {
-      game.hull -= 46; game.shake = 1; game.combo = 0; chime(90, 0.8, 0.2);
-      burst(plane.x, plane.y, plane.z, 'spray');
-      if (game.hull <= 0) { game.mode = 'crashed'; say(ground < 0 ? 'She nosed into the swell.' : 'She clipped the island.'); }
-      else { plane.y = deckY + 42; plane.pitch = 0.14; plane.speed = Math.max(plane.speed, 52); say('Hard knock! Hull ' + Math.round(game.hull) + '% — climb away!'); }
+      S.combo = 1; say('MISSED — COMBO LOST, NEXT RING AHEAD', 2.6); chime(196, 0.5, 0.14);
+      S.ring++;
     }
   }
-  if (audio && engineGain) {
-    const on = game.mode === 'play' && !game.muted;
-    engineOsc.frequency.value = 46 + plane.throttle * 68 + plane.speed * 0.22;
-    engineGain.gain.value = on ? 0.028 + plane.throttle * 0.05 : 0;
-    windGain.gain.value = on ? clamp((plane.speed - 30) / 900, 0, 0.09) : 0;
+  // runway finish
+  if (S.ring >= 12 && S.z > RUNWAY_Z && S.z < COURSE_END) {
+    if (S.y < 16 && Math.abs(S.x) < 24) {
+      const bonus = Math.max(0, 3000 - Math.round(S.raceT * 9)) + S.hull * 700;
+      S.score += bonus; S.mode = 'finish'; S.finished = true;
+      S.landMsg = `TOUCHDOWN ON 07 · TIME ${fmtTime(S.raceT)} · HULL BONUS +${bonus}`;
+      chime(784, 0.9, 0.18); chime(1046, 1.2, 0.16);
+    } else if (S.y < 7) { crash('HARD LANDING'); return; }
+  }
+  if (S.z > COURSE_END + 500) { S.mode = 'finish'; S.finished = S.ring >= 12;
+    S.landMsg = 'YOU OVERSHOT THE MESA — PRESS R TO RACE AGAIN'; }
+  for (let i = 0; i < 3; i++) spawnParticle(false);
+  if (AC && engGain && !S.muted) {
+    engOsc.frequency.value = 52 + S.throttle * 66 + (S.boostT > 0 ? 26 : 0);
+    engGain.gain.value = 0.035 + S.throttle * 0.03;
+    windGain.gain.value = clamp((S.speed - 60) / 2600, 0, 0.05);
   }
 }
-function burst(x, y, z, kind) {
-  for (let i = 0; i < 42; i++) {
-    const a = Math.random() * TAU, s = 8 + Math.random() * 26;
-    particles.push({ x, y, z, vx: Math.cos(a) * s, vy: (Math.random() - 0.3) * 22, vz: Math.sin(a) * s, t: 0, kind });
-  }
-}
+const fmtTime = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}.${Math.floor((s % 1) * 10)}`;
 
-// ---------- 3D projection ----------
-let cam = { x: 0, y: 0, z: 0 };
-function updateCamera() {
-  const fx = Math.sin(plane.heading), fz = Math.cos(plane.heading);
-  if (game.camera === 'cockpit') { cam.x = plane.x + fx * 6; cam.y = plane.y + 4.5; cam.z = plane.z + fz * 6; }
-  else { cam.x = plane.x - fx * 92; cam.y = plane.y + 27; cam.z = plane.z - fz * 92; }
-}
+/* ---------------- projection ---------------- */
+let camX = 0, camY = 60, camZ = 0;
 function project(x, y, z) {
-  const fx = Math.sin(plane.heading), fz = Math.cos(plane.heading);
-  const rx = fz, rz = -fx; // right vector
-  const dx = x - cam.x, dy = y - cam.y, dz = z - cam.z;
-  let cx = dx * rx + dz * rz;
-  let cz = dx * fx + dz * fz;
-  let cy = dy;
-  // pitch the world opposite the nose, then bank it opposite the roll
-  const cp = Math.cos(-plane.pitch * 0.82), sp = Math.sin(-plane.pitch * 0.82);
-  const y2 = cy * cp - cz * sp, z2 = cy * sp + cz * cp; cy = y2; cz = z2;
-  if (cz < 6) return null;
-  const focal = H * 1.12;
-  let sx = cx / cz * focal, sy = -cy / cz * focal;
-  const cr = Math.cos(-plane.roll * 0.72), sr = Math.sin(-plane.roll * 0.72);
-  const bx = sx * cr - sy * sr, by = sx * sr + sy * cr;
-  const shakeX = game.shake ? (Math.random() - 0.5) * game.shake * 14 : 0;
-  const shakeY = game.shake ? (Math.random() - 0.5) * game.shake * 14 : 0;
-  return { x: W / 2 + bx + shakeX, y: H * 0.46 + by + shakeY, z: cz, s: focal / cz };
+  const dz = z - camZ;
+  if (dz < 6) return null;
+  const s = 640 / dz;
+  return { x: W / 2 + (x - camX) * s, y: H * 0.515 - (y - camY) * s, s, dz };
 }
-function poly(points, fill, stroke) {
+function poly(pts, fill) {
   ctx.beginPath();
-  points.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y));
-  ctx.closePath();
-  if (fill) { ctx.fillStyle = fill; ctx.fill(); }
-  if (stroke) { ctx.strokeStyle = stroke; ctx.stroke(); }
+  ctx.moveTo(pts[0].x, pts[0].y);
+  for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+  ctx.closePath(); ctx.fillStyle = fill; ctx.fill();
 }
+function fog(c, dz) { return mixc(c, HAZE, clamp(dz / 2100, 0, 0.82)); }
 
-// ---------- scenery rendering ----------
+/* ---------------- scenery ---------------- */
 function drawSky() {
-  // The sky itself is the clock: deep dawn blue warms to full morning gold
-  // as the five minutes burn down, so urgency is visible without reading numbers.
-  const dayT = SHOT ? 0.35 : clamp(game.elapsed / 300, 0, 1);
-  const mix = (a, b) => 'rgb(' + a.map((v, i) => Math.round(lerp(v, b[i], dayT))).join(',') + ')';
-  const g = ctx.createLinearGradient(0, 0, 0, H);
-  g.addColorStop(0, mix([30, 58, 102], [62, 128, 186]));
-  g.addColorStop(0.34, mix([110, 112, 164], [140, 184, 220]));
-  g.addColorStop(0.52, mix([232, 144, 124], [250, 196, 140]));
-  g.addColorStop(0.62, mix([247, 196, 137], [255, 226, 170]));
-  g.addColorStop(1, mix([44, 93, 116], [52, 120, 148]));
+  const g = ctx.createLinearGradient(0, 0, 0, H * 0.72);
+  g.addColorStop(0, '#241038'); g.addColorStop(0.34, '#5c1d4e');
+  g.addColorStop(0.58, '#b63a4e'); g.addColorStop(0.78, '#f0713a');
+  g.addColorStop(1, '#ffc15e');
   ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
-  // Sun low in the east (heading 90°) with a halo; fades as you turn away.
-  const sunAz = Math.PI / 2, rel = wrapAngle(sunAz - plane.heading);
-  if (Math.abs(rel) < 1.5) {
-    const sx = W / 2 + Math.tan(rel) * H * 1.12;
-    const sy = H * 0.46 - Math.tan(0.055 - plane.pitch * 0.82) * H * 1.12;
-    const halo = ctx.createRadialGradient(sx, sy, 4, sx, sy, H * 0.55);
-    halo.addColorStop(0, 'rgba(255,236,190,0.95)'); halo.addColorStop(0.12, 'rgba(255,196,130,0.55)');
-    halo.addColorStop(1, 'rgba(255,170,110,0)');
-    ctx.fillStyle = halo; ctx.fillRect(0, 0, W, H);
-    ctx.beginPath(); ctx.arc(sx, sy, H * 0.045, 0, TAU); ctx.fillStyle = '#fff3d0'; ctx.fill();
-  }
-  // Early stars overhead + distant bird skeins.
-  ctx.fillStyle = 'rgba(255,255,255,0.75)';
+  // early stars up top
+  ctx.fillStyle = 'rgba(255,240,220,0.8)';
   for (let i = 0; i < 70; i++) {
-    const x = hash(i, 3) * W, y = hash(i, 5) * H * 0.3;
-    ctx.globalAlpha = 0.25 + hash(i, 9) * 0.6; ctx.fillRect(x, y, 1.6, 1.6);
+    const sx = hash(i * 3.1) * W, sy = hash(i * 7.7) * H * 0.30;
+    ctx.globalAlpha = 0.25 + hash(i) * 0.6 * (1 - sy / (H * 0.34));
+    ctx.fillRect(sx, sy, 2, 2);
   }
   ctx.globalAlpha = 1;
-  ctx.strokeStyle = 'rgba(40,45,70,0.8)'; ctx.lineWidth = 1.6;
-  for (let flock = 0; flock < 3; flock++) {
-    const bx = ((tGlobal * (14 + flock * 5) + flock * 420) % (W + 300)) - 150;
-    const by = H * (0.16 + flock * 0.07) + Math.sin(tGlobal + flock) * 8;
-    for (let i = 0; i < 7; i++) {
-      const ox = (i % 4) * 20 - Math.floor(i / 4) * 12, oy = Math.abs(i - 3) * 6;
-      const flap = Math.sin(tGlobal * 7 + i) * 4;
-      ctx.beginPath();
-      ctx.moveTo(bx + ox - 8, by + oy - flap); ctx.quadraticCurveTo(bx + ox, by + oy + 3, bx + ox + 8, by + oy - flap);
-      ctx.stroke();
-    }
+  // the sun, low and huge, dead ahead of the course
+  const sunX = W * 0.5 - camX * 1.4, sunY = H * 0.475;
+  const glow = ctx.createRadialGradient(sunX, sunY, 10, sunX, sunY, 430);
+  glow.addColorStop(0, 'rgba(255,236,170,0.95)');
+  glow.addColorStop(0.25, 'rgba(255,170,80,0.55)');
+  glow.addColorStop(1, 'rgba(255,110,60,0)');
+  ctx.fillStyle = glow; ctx.fillRect(0, 0, W, H);
+  const disc = ctx.createLinearGradient(0, sunY - 96, 0, sunY + 96);
+  disc.addColorStop(0, '#fff3c4'); disc.addColorStop(0.6, '#ffb84e'); disc.addColorStop(1, '#ff7a36');
+  ctx.fillStyle = disc;
+  ctx.beginPath(); ctx.arc(sunX, sunY, 96, 0, TAU); ctx.fill();
+  // banded dusk clouds
+  for (let i = 0; i < 15; i++) {
+    const cy = 46 + hash(i * 13.3) * 300;
+    const cx = ((hash(i * 5.9) * 1600 - S.z * (0.05 + hash(i) * 0.06) - camX * 2) % 1600 + 1600) % 1600 - 160;
+    const cw = 150 + hash(i * 3) * 300, warm = cy > 210;
+    ctx.fillStyle = warm ? 'rgba(255,150,90,0.50)' : 'rgba(70,30,80,0.55)';
+    ctx.beginPath(); ctx.ellipse(cx, cy, cw, 7 + hash(i * 9) * 9, 0, 0, TAU); ctx.fill();
+    ctx.fillStyle = warm ? 'rgba(255,205,140,0.55)' : 'rgba(120,60,110,0.4)';
+    ctx.beginPath(); ctx.ellipse(cx, cy + 7, cw * 0.82, 4.5, 0, 0, TAU); ctx.fill();
   }
-}
-
-function terrainColor(h, slope, x, z, dist) {
-  const n = hash(Math.floor(x / 45), Math.floor(z / 45));
-  let r, g, b;
-  if (h < 1.5) { // sea, dawn-lit with sparkle
-    const sparkle = smoothNoise(x / 130 + tGlobal * 0.35, z / 130) * 22;
-    r = 26 + sparkle; g = 92 + sparkle; b = 122 + sparkle;
-  } else if (h < 6) { r = 232; g = 205; b = 150; }              // wet sand
-  else if (h < 26) { r = 96 + n * 14; g = 156 + n * 14; b = 78; } // meadow
-  else if (h < 70) { r = 48 + n * 12; g = 118 + n * 16; b = 62; } // jungle
-  else if (h < 130) { r = 104; g = 96; b = 84; }                  // rock
-  else { r = 128; g = 112; b = 104; }                             // ash cone
-  const shade = clamp(1 - slope * 0.55, 0.55, 1.08);
-  const fog = clamp(dist / 2600, 0, 0.72);
-  r = lerp(r * shade, 240, fog); g = lerp(g * shade, 178, fog); b = lerp(b * shade, 152, fog);
-  return 'rgb(' + (r | 0) + ',' + (g | 0) + ',' + (b | 0) + ')';
-}
-
-function drawTerrain() {
-  const step = 48, range = 1150;
-  const cx = Math.round(plane.x / step) * step, cz = Math.round(plane.z / step) * step;
-  const quads = [];
-  for (let gx = cx - range; gx < cx + range; gx += step) {
-    for (let gz = cz - range; gz < cz + range; gz += step) {
-      const corners = [[gx, gz], [gx + step, gz], [gx + step, gz + step], [gx, gz + step]];
-      const pts = [], hs = [];
-      let ok = true, zSum = 0;
-      for (const [x, z] of corners) {
-        const h = Math.max(terrainHeight(x, z), 0); hs.push(h);
-        const p = project(x, h, z);
-        if (!p) { ok = false; break; }
-        pts.push(p); zSum += p.z;
-      }
-      if (!ok || zSum / 4 > 3000) continue;
-      quads.push({ pts, h: (hs[0] + hs[1] + hs[2] + hs[3]) / 4, slope: Math.max(...hs) - Math.min(...hs), x: gx, z: gz, d: zSum / 4 });
-    }
-  }
-  quads.sort((a, b) => b.d - a.d);
-  for (const q of quads) poly(q.pts, terrainColor(q.h, q.slope / step, q.x, q.z, q.d));
-}
-
-function drawRunwayAndHarbour() {
-  const hw = RUNWAY.width / 2, hl = RUNWAY.length / 2, y = 8.4;
-  const c = [[-hw, -hl], [hw, -hl], [hw, hl], [-hw, hl]].map(([dx, dz]) => project(RUNWAY.x + dx, y, RUNWAY.z + dz));
-  if (c.every(Boolean)) {
-    poly(c, '#3d4148');
-    // centreline dashes + threshold bars + edge lights
-    for (let i = -5; i <= 5; i++) {
-      const a = project(RUNWAY.x, y + 0.2, RUNWAY.z + i * 48 - 14), b = project(RUNWAY.x, y + 0.2, RUNWAY.z + i * 48 + 14);
-      if (a && b) { ctx.strokeStyle = '#f5efdc'; ctx.lineWidth = Math.max(1, a.s * 2.2); ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke(); }
-    }
+  // distant mesa silhouettes, two parallax layers
+  for (const layer of [{ y: H * 0.562, c: 'rgba(112,44,74,0.80)', par: 0.16, h: 88 },
+                       { y: H * 0.588, c: 'rgba(78,30,58,0.92)', par: 0.34, h: 60 }]) {
+    ctx.fillStyle = layer.c; ctx.beginPath(); ctx.moveTo(-40, layer.y);
     for (let i = 0; i <= 10; i++) {
-      for (const side of [-1, 1]) {
-        const p = project(RUNWAY.x + side * (hw + 5), y + 1, RUNWAY.z - hl + i * (RUNWAY.length / 10));
-        if (p) { ctx.beginPath(); ctx.arc(p.x, p.y, Math.max(1.4, p.s * 1.5), 0, TAU); ctx.fillStyle = i % 2 ? '#ffd76a' : '#8ef2ff'; ctx.fill(); }
+      const mx = i * (W / 9) - ((S.z * layer.par) % (W / 9));
+      const mh = layer.h * (0.35 + hash(i * 17 + layer.par * 100) * 0.85);
+      ctx.lineTo(mx - 56, layer.y); ctx.lineTo(mx - 30, layer.y - mh);
+      ctx.lineTo(mx + 42, layer.y - mh); ctx.lineTo(mx + 74, layer.y);
+    }
+    ctx.lineTo(W + 40, layer.y); ctx.closePath(); ctx.fill();
+  }
+}
+const STRATA = [[122, 52, 44], [158, 74, 48], [196, 104, 58], [226, 140, 78], [240, 172, 104]];
+function drawCanyon() {
+  const stepZ = 55, far = camZ + 1850;
+  const start = Math.floor(camZ / stepZ) * stepZ;
+  for (let z = far; z >= start; z -= stepZ) {
+    const z2 = z + stepZ, idx = Math.round(z / stepZ);
+    const seg = zz => {
+      const half = canyonHalf(zz), rim = rimY(zz);
+      return {
+        fl: project(-half * 0.52, 0, zz), fr: project(half * 0.52, 0, zz),
+        rl: project(-half, rim, zz), rr: project(half, rim, zz),
+        ol: project(-half - 340, rim + 16, zz), orr: project(half + 340, rim + 16, zz),
+        wl: project(-13 - 5 * Math.sin(zz * 0.01), 0.6, zz),
+        wr: project(13 + 5 * Math.cos(zz * 0.008), 0.6, zz),
+      };
+    };
+    const a = seg(z), b = seg(z2);
+    if (!a.fl || !b.fl || !a.rl || !b.rl) continue;
+    const dz = z - camZ;
+    // rim plateaus
+    poly([a.rl, b.rl, b.ol, a.ol], css(fog([86, 44, 58], dz)));
+    poly([a.rr, b.rr, b.orr, a.orr], css(fog([78, 40, 54], dz)));
+    // strata walls in bands, floor edge up to the rim
+    for (let band = 0; band < 4; band++) {
+      const t0 = band / 4, t1 = (band + 1) / 4;
+      const at = (p, q, t) => ({ x: lerp(p.x, q.x, t), y: lerp(p.y, q.y, t) });
+      const col = STRATA[band % STRATA.length];
+      const shadeL = mixc(col, [60, 24, 40], 0.18), shadeR = mixc(col, [255, 170, 90], 0.14);
+      poly([at(a.fl, a.rl, t0), at(b.fl, b.rl, t0), at(b.fl, b.rl, t1), at(a.fl, a.rl, t1)],
+           css(fog(shadeL, dz)));
+      poly([at(a.fr, a.rr, t0), at(b.fr, b.rr, t0), at(b.fr, b.rr, t1), at(a.fr, a.rr, t1)],
+           css(fog(shadeR, dz)));
+    }
+    // canyon floor and the river catching the sunset
+    poly([a.fl, b.fl, b.fr, a.fr], css(fog([96, 54, 48], dz)));
+    const river = mixc([255, 176, 92], [150, 70, 120], 0.22 + 0.18 * Math.sin(z * 0.02 + S.t * 2));
+    poly([a.wl, b.wl, b.wr, a.wr], css(fog(river, dz), 0.92));
+    if (idx % 2 === 0) { // sun glints on the water
+      ctx.fillStyle = `rgba(255,230,170,${clamp(0.55 - dz / 2400, 0, 0.55)})`;
+      const gx = lerp(a.wl.x, a.wr.x, hash(idx * 3.7));
+      ctx.fillRect(gx, a.wl.y, Math.max(2, a.wl.s * 3.2), Math.max(1, a.wl.s * 0.5));
+    }
+    // cliff cracks, facet shading and a sunlit rim edge
+    if (dz < 1250) {
+      const at2 = (p, q, t) => ({ x: lerp(p.x, q.x, t), y: lerp(p.y, q.y, t) });
+      ctx.strokeStyle = `rgba(52,20,34,${clamp(0.5 - dz / 2600, 0.08, 0.5)})`;
+      ctx.lineWidth = clamp(a.fl.s * 0.55, 1, 3.4); ctx.lineCap = 'round';
+      for (let j = 0; j < 3; j++) {
+        const t0 = 0.15 + hash(idx * 11 + j * 5) * 0.7;
+        const lp = at2(a.fl, a.rl, t0), lq = at2(b.fl, b.rl, t0 + 0.22);
+        ctx.beginPath(); ctx.moveTo(lp.x, lp.y); ctx.lineTo(lq.x, lq.y); ctx.stroke();
+        const rp2 = at2(a.fr, a.rr, t0), rq = at2(b.fr, b.rr, t0 + 0.22);
+        ctx.beginPath(); ctx.moveTo(rp2.x, rp2.y); ctx.lineTo(rq.x, rq.y); ctx.stroke();
+      }
+      ctx.strokeStyle = `rgba(255,205,140,${clamp(0.85 - dz / 1800, 0.1, 0.85)})`;
+      ctx.lineWidth = clamp(a.rl.s * 0.8, 1.2, 4.5);
+      ctx.beginPath(); ctx.moveTo(a.rl.x, a.rl.y); ctx.lineTo(b.rl.x, b.rl.y); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(a.rr.x, a.rr.y); ctx.lineTo(b.rr.x, b.rr.y); ctx.stroke();
+      // boulders strewn on the canyon floor
+      for (let j = 0; j < 2; j++) {
+        const side = hash(idx * 23 + j * 3) > 0.5 ? 1 : -1;
+        const p = project(side * canyonHalf(z) * (0.30 + hash(idx + j * 9) * 0.16), 1.5,
+                          z + hash(idx * 5 + j) * stepZ);
+        if (!p) continue;
+        ctx.fillStyle = css(fog([74, 42, 46], dz));
+        ctx.beginPath(); ctx.ellipse(p.x, p.y, p.s * 3.6, p.s * 1.9, 0, 0, TAU); ctx.fill();
       }
     }
-    const num = project(RUNWAY.x, y + 0.3, RUNWAY.z - hl + 46);
-    if (num && num.s > 0.35) { ctx.fillStyle = '#f5efdc'; ctx.font = 'bold ' + Math.round(30 * num.s) + 'px Georgia'; ctx.textAlign = 'center'; ctx.fillText('07', num.x, num.y); }
-  }
-  // Lighthouse on the point, beam sweeping the dawn.
-  const lh = project(190, terrainHeight(190, 1080), 1080);
-  if (lh) {
-    const s = lh.s, topY = lh.y - 86 * s;
-    for (let i = 0; i < 4; i++) {
-      ctx.fillStyle = i % 2 ? '#e8e2d2' : '#c8433c';
-      const w0 = (13 - i * 1.6) * s, w1 = (13 - (i + 1) * 1.6) * s;
-      poly([{ x: lh.x - w0, y: lh.y - i * 19 * s }, { x: lh.x + w0, y: lh.y - i * 19 * s },
-            { x: lh.x + w1, y: lh.y - (i + 1) * 19 * s }, { x: lh.x - w1, y: lh.y - (i + 1) * 19 * s }], ctx.fillStyle);
+    // scrub, boulders and cacti on the rims
+    if (dz < 1150) {
+      for (let j = 0; j < 3; j++) {
+        const side = hash(idx * 31 + j * 7) > 0.5 ? 1 : -1;
+        const px = side * (canyonHalf(z) + 14 + hash(idx + j * 13) * 90);
+        const p = project(px, rimY(z) + 7, z + hash(idx * 7 + j) * stepZ);
+        if (!p || p.x < -60 || p.x > W + 60) continue;
+        const s = p.s;
+        if (hash(idx * 3 + j) > 0.55) {           // saguaro
+          ctx.strokeStyle = css(fog([38, 84, 58], dz)); ctx.lineWidth = Math.max(1.4, s * 1.5);
+          ctx.lineCap = 'round'; ctx.beginPath();
+          ctx.moveTo(p.x, p.y); ctx.lineTo(p.x, p.y - s * 11);
+          ctx.moveTo(p.x, p.y - s * 6); ctx.lineTo(p.x - s * 3.4, p.y - s * 6);
+          ctx.lineTo(p.x - s * 3.4, p.y - s * 9.4);
+          ctx.moveTo(p.x, p.y - s * 7.6); ctx.lineTo(p.x + s * 3.4, p.y - s * 7.6);
+          ctx.lineTo(p.x + s * 3.4, p.y - s * 10.6); ctx.stroke();
+        } else {                                   // boulder / scrub
+          ctx.fillStyle = css(fog([92, 54, 52], dz));
+          ctx.beginPath(); ctx.ellipse(p.x, p.y - s * 1.6, s * 4.4, s * 2.6, 0, 0, TAU); ctx.fill();
+          ctx.fillStyle = css(fog([52, 92, 60], dz));
+          ctx.beginPath(); ctx.ellipse(p.x + s * 3, p.y - s * 2.4, s * 3, s * 2, 0, 0, TAU); ctx.fill();
+        }
+      }
     }
-    ctx.fillStyle = '#2c3242'; ctx.fillRect(lh.x - 8 * s, topY - 4 * s, 16 * s, 12 * s);
-    const beamA = tGlobal * 0.7;
-    const beam = ctx.createLinearGradient(lh.x, topY, lh.x + Math.cos(beamA) * 340 * s, topY + Math.sin(beamA) * 60 * s);
-    beam.addColorStop(0, 'rgba(255,240,180,0.5)'); beam.addColorStop(1, 'rgba(255,240,180,0)');
-    ctx.fillStyle = beam;
-    ctx.beginPath(); ctx.moveTo(lh.x, topY);
-    ctx.lineTo(lh.x + Math.cos(beamA) * 340 * s, topY + Math.sin(beamA) * 60 * s - 26 * s);
-    ctx.lineTo(lh.x + Math.cos(beamA) * 340 * s, topY + Math.sin(beamA) * 60 * s + 26 * s);
+  }
+  drawArchAndFalls();
+  drawRunway();
+}
+function drawArchAndFalls() {
+  // natural stone arch spanning the canyon
+  const half = canyonHalf(ARCH_Z), rim = rimY(ARCH_Z);
+  const l = project(-half * 0.98, rim * 0.34, ARCH_Z), r = project(half * 0.98, rim * 0.34, ARCH_Z);
+  const top = project(0, rim + 44, ARCH_Z);
+  if (l && r && top && l.dz < 1700) {
+    ctx.strokeStyle = css(fog([92, 38, 44], l.dz));
+    ctx.lineWidth = Math.max(4, l.s * 17); ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(l.x, l.y);
+    ctx.quadraticCurveTo(top.x, top.y - l.s * 16, r.x, r.y); ctx.stroke();
+    ctx.strokeStyle = css(fog([226, 144, 84], l.dz));
+    ctx.lineWidth = Math.max(1.5, l.s * 5);
+    ctx.beginPath(); ctx.moveTo(l.x, l.y - l.s * 5);
+    ctx.quadraticCurveTo(top.x, top.y - l.s * 21, r.x, r.y - l.s * 5); ctx.stroke();
+  }
+  // waterfall off the east rim into the river
+  const wz = 1980, wh = canyonHalf(wz);
+  const wt = project(wh * 0.96, rimY(wz), wz), wb = project(wh * 0.40, 1, wz + 30);
+  if (wt && wb && wt.dz < 1500) {
+    const g = ctx.createLinearGradient(0, wt.y, 0, wb.y);
+    g.addColorStop(0, 'rgba(255,220,190,0.85)'); g.addColorStop(1, 'rgba(255,160,110,0.25)');
+    ctx.fillStyle = g; ctx.beginPath();
+    ctx.moveTo(wt.x - wt.s * 4, wt.y); ctx.lineTo(wt.x + wt.s * 4, wt.y);
+    ctx.lineTo(wb.x + wb.s * 7, wb.y); ctx.lineTo(wb.x - wb.s * 7, wb.y);
     ctx.closePath(); ctx.fill();
-    ctx.beginPath(); ctx.arc(lh.x, topY, Math.max(2, 6 * s), 0, TAU); ctx.fillStyle = '#fff2bb'; ctx.fill();
+    ctx.fillStyle = 'rgba(255,240,220,0.5)';
+    ctx.beginPath(); ctx.ellipse(wb.x, wb.y, wb.s * 13, wb.s * 2.4, 0, 0, TAU); ctx.fill();
   }
-  // Volcano crater glow + smoke column.
-  const crater = project(-950, terrainHeight(-950, 1500) + 4, 1500);
-  if (crater) {
-    const glow = ctx.createRadialGradient(crater.x, crater.y, 1, crater.x, crater.y, 60 * crater.s);
-    glow.addColorStop(0, 'rgba(255,150,60,0.85)'); glow.addColorStop(1, 'rgba(255,90,30,0)');
-    ctx.fillStyle = glow; ctx.beginPath(); ctx.arc(crater.x, crater.y, 60 * crater.s, 0, TAU); ctx.fill();
-    for (let i = 0; i < 7; i++) {
-      const rise = ((tGlobal * 9 + i * 26) % 180);
+  // hot-air balloons drifting over the rims
+  for (let i = 0; i < 4; i++) {
+    const bz = 700 + i * 1250 + Math.sin(S.t * 0.1 + i) * 40;
+    const bx = (i % 2 ? 1 : -1) * (150 + i * 26), by = 118 + i * 13 + Math.sin(S.t * 0.4 + i * 2) * 5;
+    const p = project(bx, by, bz);
+    if (!p || p.dz > 1900 || p.dz < 60) continue;
+    const s = p.s * 13, cols = [['#e8483f', '#ffd23e'], ['#2e9db8', '#f4f1de'],
+                               ['#7b4fa6', '#ff9e5e'], ['#3f9e5f', '#ffe08a']][i];
+    for (let stripe = -2; stripe <= 2; stripe++) {
+      ctx.fillStyle = css(fog(stripe % 2 ? [244, 241, 222] :
+        [parseInt(cols[0].slice(1, 3), 16), parseInt(cols[0].slice(3, 5), 16),
+         parseInt(cols[0].slice(5, 7), 16)], p.dz));
       ctx.beginPath();
-      ctx.arc(crater.x + Math.sin(tGlobal * 0.6 + i) * 12 * crater.s + rise * 0.22 * crater.s,
-              crater.y - rise * crater.s, (12 + rise * 0.16) * crater.s, 0, TAU);
-      ctx.fillStyle = 'rgba(235,228,232,' + (0.34 - rise / 620) + ')'; ctx.fill();
+      ctx.ellipse(p.x + stripe * s * 0.34, p.y, s * 0.36, s * 1.06, 0, 0, TAU); ctx.fill();
     }
+    ctx.strokeStyle = 'rgba(40,20,30,0.8)'; ctx.lineWidth = Math.max(1, s * 0.05);
+    ctx.beginPath(); ctx.moveTo(p.x - s * 0.4, p.y + s * 0.95);
+    ctx.lineTo(p.x - s * 0.22, p.y + s * 1.5); ctx.moveTo(p.x + s * 0.4, p.y + s * 0.95);
+    ctx.lineTo(p.x + s * 0.22, p.y + s * 1.5); ctx.stroke();
+    ctx.fillStyle = '#6b4226'; ctx.fillRect(p.x - s * 0.26, p.y + s * 1.48, s * 0.52, s * 0.4);
+  }
+  // birds riding the evening thermal
+  ctx.strokeStyle = 'rgba(35,16,38,0.85)'; ctx.lineWidth = 2.4; ctx.lineCap = 'round';
+  for (let i = 0; i < 7; i++) {
+    const bx = ((i * 173 + S.t * 26) % 1500) - 110;
+    const by = 120 + (i % 3) * 34 + Math.sin(S.t * 1.7 + i * 1.9) * 9;
+    const flap = Math.sin(S.t * 7 + i * 2.4) * 6;
+    ctx.beginPath(); ctx.moveTo(bx - 13, by + flap);
+    ctx.quadraticCurveTo(bx - 4, by - 5, bx, by);
+    ctx.quadraticCurveTo(bx + 4, by - 5, bx + 13, by + flap); ctx.stroke();
   }
 }
-
-function drawScenery() {
-  const items = [];
-  for (const t of trees) { const p = project(t.x, t.y, t.z); if (p && p.z < 2100) items.push({ p, kind: 'tree', o: t }); }
-  for (const h of houses) { const p = project(h.x, h.y, h.z); if (p && p.z < 2100) items.push({ p, kind: 'house', o: h }); }
-  for (const b of boats) { const p = project(b.x, 0, b.z); if (p && p.z < 2300) items.push({ p, kind: 'boat', o: b }); }
-  items.sort((a, b) => b.p.z - a.p.z);
-  for (const { p, kind, o } of items) {
-    const s = p.s;
-    if (kind === 'tree') {
-      const hgt = 30 * o.s * s;
-      ctx.strokeStyle = '#6d4c33'; ctx.lineWidth = Math.max(1, 2.4 * s);
-      ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.quadraticCurveTo(p.x + o.lean * 14 * s, p.y - hgt * 0.6, p.x + o.lean * 22 * s, p.y - hgt); ctx.stroke();
-      ctx.strokeStyle = '#2e7d46'; ctx.lineWidth = Math.max(1, 2 * s);
-      for (let i = 0; i < 6; i++) {
-        const a = i / 6 * TAU + o.lean;
-        ctx.beginPath(); ctx.moveTo(p.x + o.lean * 22 * s, p.y - hgt);
-        ctx.quadraticCurveTo(p.x + o.lean * 22 * s + Math.cos(a) * 17 * s, p.y - hgt - 7 * s,
-                             p.x + o.lean * 22 * s + Math.cos(a) * 24 * s, p.y - hgt + 6 * s);
-        ctx.stroke();
-      }
-    } else if (kind === 'house') {
-      const w = 26 * s, h = 15 * s;
-      ctx.fillStyle = ['#f2e3c2', '#e8b4a0', '#bcd6e8', '#f6d8a8'][Math.floor(o.hue * 4)];
-      ctx.fillRect(p.x - w / 2, p.y - h, w, h);
-      poly([{ x: p.x - w * 0.62, y: p.y - h }, { x: p.x + w * 0.62, y: p.y - h }, { x: p.x, y: p.y - h - 11 * s }], '#a5503c');
-      ctx.fillStyle = 'rgba(255,214,110,0.95)';
-      ctx.fillRect(p.x - w * 0.28, p.y - h * 0.66, Math.max(1.5, 4 * s), Math.max(1.5, 5 * s));
-      ctx.fillRect(p.x + w * 0.14, p.y - h * 0.66, Math.max(1.5, 4 * s), Math.max(1.5, 5 * s));
-    } else {
-      const w = 30 * s;
-      poly([{ x: p.x - w / 2, y: p.y }, { x: p.x + w / 2, y: p.y }, { x: p.x + w * 0.32, y: p.y + 7 * s }, { x: p.x - w * 0.32, y: p.y + 7 * s }], '#7a4a30');
-      ctx.strokeStyle = 'rgba(255,255,255,0.5)'; ctx.lineWidth = Math.max(1, 1.6 * s);
-      ctx.beginPath(); ctx.moveTo(p.x - w * 0.7, p.y + 9 * s); ctx.lineTo(p.x + w * 0.7, p.y + 9 * s); ctx.stroke();
-      if (o.sail) {
-        ctx.strokeStyle = '#5a4030'; ctx.lineWidth = Math.max(1, 2 * s);
-        ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(p.x, p.y - 34 * s); ctx.stroke();
-        poly([{ x: p.x, y: p.y - 34 * s }, { x: p.x, y: p.y - 3 * s }, { x: p.x + 19 * s, y: p.y - 3 * s }], '#fdf6e3');
-        poly([{ x: p.x, y: p.y - 30 * s }, { x: p.x, y: p.y - 3 * s }, { x: p.x - 13 * s, y: p.y - 3 * s }], '#f3c969');
-      }
+function drawRunway() {
+  const a = project(-21, 2, RUNWAY_Z), b = project(21, 2, RUNWAY_Z);
+  const c = project(21, 2, COURSE_END), d = project(-21, 2, COURSE_END);
+  if (!a || !c || a.dz > 2000) return;
+  poly([a, b, c, d], css(fog([52, 48, 58], a.dz)));
+  // centreline dashes + threshold bars + the big 07
+  for (let z = RUNWAY_Z + 26; z < COURSE_END - 20; z += 62) {
+    const p1 = project(-1.6, 2.4, z), p2 = project(1.6, 2.4, z + 30);
+    if (p1 && p2) poly([p1, { x: p2.x, y: p1.y }, p2, { x: p1.x, y: p2.y }],
+                       'rgba(255,244,214,0.92)');
+  }
+  for (let i = -3; i <= 3; i++) {
+    const p1 = project(i * 5.4 - 1.4, 2.4, RUNWAY_Z + 8);
+    const p2 = project(i * 5.4 + 1.4, 2.4, RUNWAY_Z + 44);
+    if (p1 && p2) poly([{ x: p1.x, y: p1.y }, { x: p2.x, y: p1.y }, p2,
+                        { x: p1.x, y: p2.y }], 'rgba(255,244,214,0.95)');
+  }
+  const num = project(0, 3, RUNWAY_Z + 120);
+  if (num && num.s > 0.35) {
+    ctx.save(); ctx.translate(num.x, num.y); ctx.scale(1, 0.42);
+    ctx.fillStyle = 'rgba(255,244,214,0.95)'; ctx.textAlign = 'center';
+    ctx.font = `900 ${Math.round(num.s * 34)}px system-ui, sans-serif`;
+    ctx.fillText('07', 0, 0); ctx.restore();
+  }
+  // edge lights + approach strobes, lit for dusk
+  for (let z = RUNWAY_Z - 260; z <= COURSE_END; z += 58) {
+    for (const side of [-1, 1]) {
+      const p = project(side * (z < RUNWAY_Z ? 8 : 23), 3.4, z);
+      if (!p || p.dz > 1900) continue;
+      const blink = z < RUNWAY_Z && Math.sin(S.t * 6 - z * 0.05) > 0.2;
+      ctx.fillStyle = blink ? '#ffffff' : '#ffd76a';
+      ctx.shadowColor = '#ffb84e'; ctx.shadowBlur = 12;
+      ctx.beginPath(); ctx.arc(p.x, p.y, clamp(p.s * 1.15, 1.6, 6), 0, TAU); ctx.fill();
+      ctx.shadowBlur = 0;
     }
   }
-  // Clouds drift and wrap around the course.
-  for (const c of clouds) {
-    const x = c.x + ((tGlobal * c.drift) % 400);
-    const p = project(x, c.y, c.z);
-    if (!p || p.z > 3400) continue;
-    const w = c.s * p.s;
-    ctx.fillStyle = 'rgba(255,238,228,0.82)';
-    for (const [ox, oy, r] of [[-0.5, 0.08, 0.42], [0, -0.1, 0.55], [0.5, 0.06, 0.4], [0.18, 0.16, 0.46]]) {
-      ctx.beginPath(); ctx.ellipse(p.x + ox * w, p.y + oy * w * 0.4, r * w, r * w * 0.36, 0, 0, TAU); ctx.fill();
-    }
-    ctx.fillStyle = 'rgba(247,180,150,0.35)';
-    ctx.beginPath(); ctx.ellipse(p.x, p.y + w * 0.14, w * 0.72, w * 0.16, 0, 0, TAU); ctx.fill();
+  // windsock + hangar + parked planes beside the strip
+  const hp = project(64, 2, RUNWAY_Z + 190);
+  if (hp && hp.dz < 1600) {
+    const s = hp.s;
+    ctx.fillStyle = css(fog([128, 64, 52], hp.dz));
+    ctx.fillRect(hp.x, hp.y - s * 17, s * 52, s * 17);
+    ctx.fillStyle = css(fog([84, 40, 48], hp.dz));
+    ctx.beginPath(); ctx.moveTo(hp.x - s * 3, hp.y - s * 17);
+    ctx.lineTo(hp.x + s * 26, hp.y - s * 29); ctx.lineTo(hp.x + s * 55, hp.y - s * 17);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = 'rgba(255,205,120,0.95)';
+    ctx.fillRect(hp.x + s * 8, hp.y - s * 12, s * 9, s * 12);
+    ctx.fillRect(hp.x + s * 34, hp.y - s * 12, s * 9, s * 12);
   }
 }
-
 function drawRings() {
-  const sorted = rings.map(r => ({ r, p: project(r.x, r.y, r.z) })).filter(o => o.p).sort((a, b) => b.p.z - a.p.z);
-  for (const { r, p } of sorted) {
-    const isNext = rings[game.ringIndex] === r;
-    const right = { x: r.dz, z: -r.dx };
-    const pts = [];
-    for (let i = 0; i <= 36; i++) {
-      const a = i / 36 * TAU;
-      const q = project(r.x + right.x * Math.cos(a) * r.r, r.y + Math.sin(a) * r.r, r.z + right.z * Math.cos(a) * r.r);
-      if (!q) { pts.length = 0; break; }
-      pts.push(q);
+  const ordered = RINGS.filter(r => r.z > camZ + 30 && r.z < camZ + 1750)
+                       .sort((p, q) => q.z - p.z);
+  for (const r of ordered) {
+    const p = project(r.x, r.y, r.z);
+    if (!p) continue;
+    const isNext = r.i === S.ring, done = r.i < S.ring;
+    const rad = r.r * p.s;
+    if (rad < 3) continue;
+    const pulse = isNext ? 1 + Math.sin(S.t * 5.2) * 0.045 : 1;
+    const base = r.boost ? [64, 224, 255] : [255, 196, 64];
+    ctx.save();
+    ctx.globalAlpha = done ? 0.16 : clamp(1.25 - p.dz / 1500, 0.25, 1);
+    ctx.shadowColor = css(base); ctx.shadowBlur = isNext ? 34 : 16;
+    ctx.strokeStyle = css(base); ctx.lineWidth = clamp(rad * 0.13, 2.5, 17);
+    ctx.beginPath(); ctx.arc(p.x, p.y, rad * pulse, 0, TAU); ctx.stroke();
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = 'rgba(255,255,255,0.9)'; ctx.lineWidth = clamp(rad * 0.045, 1.2, 6);
+    ctx.beginPath(); ctx.arc(p.x, p.y, rad * pulse * 0.90, 0, TAU); ctx.stroke();
+    // chevrons around the rim pointing the way through
+    ctx.fillStyle = css(base);
+    for (let j = 0; j < 8; j++) {
+      const a = j / 8 * TAU + S.t * (isNext ? 0.9 : 0.25);
+      const cxp = p.x + Math.cos(a) * rad * pulse, cyp = p.y + Math.sin(a) * rad * pulse;
+      ctx.save(); ctx.translate(cxp, cyp); ctx.rotate(a + Math.PI / 2);
+      const cs = clamp(rad * 0.11, 2, 13);
+      ctx.beginPath(); ctx.moveTo(-cs, cs * 0.7); ctx.lineTo(0, -cs);
+      ctx.lineTo(cs, cs * 0.7); ctx.lineTo(0, cs * 0.15); ctx.closePath(); ctx.fill();
+      ctx.restore();
     }
-    if (!pts.length) continue;
-    const pulse = isNext ? 1 + Math.sin(tGlobal * 4.5) * 0.16 : 1;
-    const layers = r.done ? [[7, 'rgba(120,230,170,0.35)']]
-      : isNext ? [[16 * pulse, 'rgba(255,170,40,0.30)'], [8 * pulse, 'rgba(255,205,70,0.85)'], [3.4, '#fff3c4']]
-      : [[9, 'rgba(90,200,255,0.30)'], [4.5, 'rgba(150,225,255,0.85)'], [2, '#eaf9ff']];
-    for (const [wdt, col] of layers) {
-      ctx.beginPath(); pts.forEach((q, i) => i ? ctx.lineTo(q.x, q.y) : ctx.moveTo(q.x, q.y));
-      ctx.closePath(); ctx.strokeStyle = col; ctx.lineWidth = clamp(wdt * p.s * 1.5, 1, 17); ctx.stroke();
+    if (rad > 26) {
+      ctx.fillStyle = 'rgba(20,10,26,0.55)';
+      ctx.beginPath(); ctx.arc(p.x, p.y - rad * pulse - 17, 15, 0, TAU); ctx.fill();
+      ctx.fillStyle = css(base); ctx.textAlign = 'center';
+      ctx.font = '900 19px system-ui, sans-serif';
+      ctx.fillText(r.boost ? '⚡' : String(r.i + 1), p.x, p.y - rad * pulse - 10);
     }
-    // Orbiting mail sparkles + number pennant on the next ring.
-    if (isNext) {
-      for (let i = 0; i < 10; i++) {
-        const a = tGlobal * 1.8 + i / 10 * TAU;
-        const q = project(r.x + right.x * Math.cos(a) * (r.r + 9), r.y + Math.sin(a) * (r.r + 9), r.z + right.z * Math.cos(a) * (r.r + 9));
-        if (q) { ctx.beginPath(); ctx.arc(q.x, q.y, Math.max(1.6, 3.4 * q.s), 0, TAU); ctx.fillStyle = '#ffe9a8'; ctx.fill(); }
-      }
-      const top = project(r.x, r.y + r.r + 14, r.z);
-      if (top) {
-        ctx.fillStyle = '#c8433c';
-        poly([{ x: top.x, y: top.y }, { x: top.x + 44 * top.s + 18, y: top.y + 9 }, { x: top.x, y: top.y + 18 }], '#c8433c');
-        ctx.fillStyle = '#fff7e0'; ctx.font = 'bold 13px Georgia'; ctx.textAlign = 'left';
-        ctx.fillText('MAIL ' + r.id, top.x + 5, top.y + 14);
-      }
-      // Beacon column so the target reads from far away.
-      const base = project(r.x, 0, r.z), apex = project(r.x, r.y + r.r + 130, r.z);
-      if (base && apex) {
-        const grad = ctx.createLinearGradient(0, apex.y, 0, base.y);
-        grad.addColorStop(0, 'rgba(255,205,90,0)'); grad.addColorStop(1, 'rgba(255,205,90,0.34)');
-        ctx.fillStyle = grad;
-        const bw = Math.max(2, 11 * p.s);
-        ctx.fillRect(p.x - bw / 2, apex.y, bw, base.y - apex.y);
-      }
+    if (isNext) { // centre dot + range readout
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath(); ctx.arc(p.x, p.y, 4.5, 0, TAU); ctx.fill();
+      ctx.font = '800 17px system-ui, sans-serif'; ctx.textAlign = 'center';
+      ctx.fillStyle = 'rgba(255,255,255,0.95)';
+      ctx.fillText(`${Math.max(0, Math.round(r.z - S.z))} m`, p.x, p.y + rad * pulse + 26);
     }
+    ctx.restore();
   }
-  // Final approach hoops over the runway once the mail is done.
-  if (game.ringIndex >= rings.length) {
-    for (let i = 0; i < 4; i++) {
-      const z = RUNWAY.z - 520 + i * 130, y = 74 - i * 15;
-      const p = project(RUNWAY.x, y, z);
-      if (!p) continue;
-      ctx.beginPath(); ctx.ellipse(p.x, p.y, 34 * p.s * 2, 34 * p.s * 2, 0, 0, TAU);
-      ctx.strokeStyle = 'rgba(140,255,190,0.9)'; ctx.lineWidth = Math.max(1.5, 5 * p.s); ctx.stroke();
-    }
-  }
-}
-
-function drawSpeedStreaks() {
-  // Wind streaks past the canopy sell the airspeed, thicker in a dive.
-  const intensity = clamp((plane.speed - 52) / 66, 0, 1);
-  if (intensity <= 0.02) return;
-  ctx.strokeStyle = 'rgba(255,246,230,' + (0.10 + intensity * 0.30) + ')';
-  ctx.lineCap = 'round';
-  for (let i = 0; i < 26; i++) {
-    const seed = hash(i, Math.floor(tGlobal * 3));
-    const angle = seed * TAU;
-    const radius = (0.30 + hash(i, 99) * 0.62) * Math.max(W, H) * 0.5;
-    const x = W / 2 + Math.cos(angle) * radius;
-    const y = H * 0.46 + Math.sin(angle) * radius * 0.72;
-    const len = 14 + intensity * 54 * hash(i, 7);
-    ctx.lineWidth = 1 + intensity * 2.2;
-    ctx.beginPath(); ctx.moveTo(x, y);
-    ctx.lineTo(x + Math.cos(angle) * len, y + Math.sin(angle) * len * 0.72); ctx.stroke();
-  }
-  // A dotted ribbon of mail-sparkles curves from the nose toward the next ring.
-  const target = rings[game.ringIndex];
-  if (target) {
-    for (let i = 1; i <= 14; i++) {
-      const t = i / 15;
-      const x = lerp(plane.x, target.x, t);
-      const y = lerp(plane.y, target.y, t) + Math.sin(t * Math.PI) * 16;
-      const z = lerp(plane.z, target.z, t);
-      const p = project(x, y, z);
-      if (!p) continue;
-      ctx.beginPath(); ctx.arc(p.x, p.y, Math.max(1.2, (2.6 - t) * p.s * 1.6), 0, TAU);
-      ctx.fillStyle = 'rgba(255,215,106,' + (0.75 - t * 0.45) + ')'; ctx.fill();
+  // green approach hoops after the last ring
+  if (S.ring >= 12) {
+    for (let i = 0; i < 3; i++) {
+      const p = project(0, 32 - i * 7, RUNWAY_Z - 300 + i * 105);
+      if (!p || p.dz > 1600) continue;
+      ctx.strokeStyle = 'rgba(92,255,150,0.95)'; ctx.lineWidth = clamp(p.s * 3.4, 2, 12);
+      ctx.shadowColor = '#5cff96'; ctx.shadowBlur = 22;
+      ctx.beginPath(); ctx.arc(p.x, p.y, 19 * p.s, 0, TAU); ctx.stroke();
+      ctx.shadowBlur = 0;
     }
   }
 }
 
-function drawParticles() {
-  for (const p of particles) {
-    const q = project(p.x, p.y, p.z);
-    if (!q) continue;
-    const fade = 1 - p.t / 1.4;
-    if (p.kind === 'spark') { ctx.fillStyle = 'rgba(255,220,120,' + fade + ')'; }
-    else if (p.kind === 'spray') { ctx.fillStyle = 'rgba(220,245,255,' + fade * 0.9 + ')'; }
-    else { ctx.fillStyle = 'rgba(240,238,240,' + fade * 0.4 + ')'; }
-    ctx.beginPath(); ctx.arc(q.x, q.y, Math.max(1, (p.kind === 'puff' ? 5 + p.t * 9 : 3.2) * q.s), 0, TAU); ctx.fill();
-  }
-}
-
-// ---------- the seaplane (chase view) ----------
-function drawPlane() {
-  if (game.camera === 'cockpit') return;
-  const cx = W / 2, cy = H * 0.60 + Math.sin(tGlobal * 2.1) * 3;
-  const s = Math.min(W, H) / 640;
-  ctx.save(); ctx.translate(cx, cy); ctx.rotate(plane.roll * 0.62);
-  ctx.scale(s, s);
-  // Tail feathers behind the fuselage.
-  poly([{ x: -8, y: -6 }, { x: -64, y: -38 }, { x: -58, y: -8 }, { x: -10, y: 6 }], '#b23a34');
-  poly([{ x: 8, y: -6 }, { x: 64, y: -38 }, { x: 58, y: -8 }, { x: 10, y: 6 }], '#c8433c');
-  poly([{ x: -4, y: -14 }, { x: 0, y: -58 }, { x: 9, y: -56 }, { x: 7, y: -10 }], '#8c2f2b');
-  ctx.fillStyle = '#f6d8a8'; ctx.font = 'bold 13px Georgia'; ctx.textAlign = 'center';
-  ctx.fillText('✉', 1, -34);
-  // Main wing with red tips and lit navigation lamps.
-  const wingGrad = ctx.createLinearGradient(-230, 0, 230, 0);
-  wingGrad.addColorStop(0, '#a5503c'); wingGrad.addColorStop(0.14, '#e8dcc0');
-  wingGrad.addColorStop(0.5, '#f7efdb'); wingGrad.addColorStop(0.86, '#e8dcc0'); wingGrad.addColorStop(1, '#a5503c');
-  poly([{ x: -232, y: -26 }, { x: -196, y: -44 }, { x: 196, y: -44 }, { x: 232, y: -26 },
-        { x: 210, y: -6 }, { x: -210, y: -6 }], wingGrad);
-  ctx.strokeStyle = 'rgba(120,90,60,0.55)'; ctx.lineWidth = 1.6;
-  for (const x of [-160, -105, -52, 52, 105, 160]) { ctx.beginPath(); ctx.moveTo(x, -43); ctx.lineTo(x * 1.06, -8); ctx.stroke(); }
-  ctx.fillStyle = '#c8433c'; ctx.font = 'bold 17px Georgia';
-  ctx.fillText('PELITA', -128, -22); ctx.fillText('POST', 128, -22);
-  const blink = Math.sin(tGlobal * 6) > 0.2;
-  ctx.beginPath(); ctx.arc(-228, -24, 6, 0, TAU); ctx.fillStyle = blink ? '#ff5a4e' : '#7a2a24'; ctx.fill();
-  ctx.beginPath(); ctx.arc(228, -24, 6, 0, TAU); ctx.fillStyle = blink ? '#59ff9a' : '#1f6b42'; ctx.fill();
-  // Fuselage: cream hull, teal cheatline, glass canopy with the pilot's scarf.
-  const hull = ctx.createLinearGradient(0, -46, 0, 74);
-  hull.addColorStop(0, '#fdf6e3'); hull.addColorStop(0.55, '#f0dfba'); hull.addColorStop(1, '#c9a877');
-  ctx.beginPath(); ctx.ellipse(0, 8, 40, 66, 0, 0, TAU); ctx.fillStyle = hull; ctx.fill();
-  ctx.beginPath(); ctx.ellipse(0, 26, 40, 48, 0, 0.15 * Math.PI, 0.85 * Math.PI);
-  ctx.strokeStyle = '#1f7a7d'; ctx.lineWidth = 9; ctx.stroke();
-  ctx.beginPath(); ctx.ellipse(0, -24, 27, 30, 0, 0, TAU);
-  const glass = ctx.createLinearGradient(-24, -52, 24, 4);
-  glass.addColorStop(0, '#bfe9f5'); glass.addColorStop(0.5, '#4d8fb5'); glass.addColorStop(1, '#274b73');
-  ctx.fillStyle = glass; ctx.fill();
-  ctx.strokeStyle = '#8c6a44'; ctx.lineWidth = 3; ctx.stroke();
-  ctx.beginPath(); ctx.arc(0, -26, 11, 0, TAU); ctx.fillStyle = '#e8b48c'; ctx.fill(); // pilot
-  ctx.beginPath(); ctx.arc(0, -31, 11.5, Math.PI, TAU); ctx.fillStyle = '#7a4a30'; ctx.fill(); // leather cap
-  ctx.strokeStyle = '#f3c969'; ctx.lineWidth = 4;
-  ctx.beginPath(); ctx.moveTo(6, -18);
-  ctx.quadraticCurveTo(24 + Math.sin(tGlobal * 9) * 5, -12, 34 + Math.sin(tGlobal * 9 + 1) * 7, -20 + Math.cos(tGlobal * 7) * 4);
-  ctx.stroke();
-  ctx.strokeStyle = 'rgba(255,255,255,0.65)'; ctx.lineWidth = 3;
-  ctx.beginPath(); ctx.moveTo(-17, -44); ctx.quadraticCurveTo(-22, -26, -15, -8); ctx.stroke();
-  // Mail sacks strapped behind the canopy.
-  for (const [x, y] of [[-20, 34], [18, 38]]) {
-    ctx.beginPath(); ctx.ellipse(x, y, 15, 12, 0.3, 0, TAU); ctx.fillStyle = '#b98d5f'; ctx.fill();
-    ctx.strokeStyle = '#7a5a38'; ctx.lineWidth = 2; ctx.stroke();
-    ctx.fillStyle = '#5a4030'; ctx.font = 'bold 11px Georgia'; ctx.fillText('✉', x, y + 4);
-  }
-  // Twin floats on struts.
+/* ---------------- aircraft ---------------- */
+function drawPlane(cx, cy, size, bank, paint, ghost) {
+  ctx.save(); ctx.translate(cx, cy); ctx.rotate(bank);
+  if (ghost) ctx.globalAlpha = 0.78;
+  const u = size / 100;
+  // soft shadow-glow under the airframe
+  ctx.fillStyle = ghost ? 'rgba(80,230,255,0.20)' : 'rgba(255,140,60,0.20)';
+  ctx.beginPath(); ctx.ellipse(0, 26 * u, 118 * u, 20 * u, 0, 0, TAU); ctx.fill();
+  // main wing, swept, with sunset-lit top surface
+  const wing = ctx.createLinearGradient(-150 * u, 0, 150 * u, 0);
+  wing.addColorStop(0, paint.dark); wing.addColorStop(0.5, paint.light);
+  wing.addColorStop(1, paint.dark);
+  ctx.fillStyle = wing;
+  ctx.beginPath();
+  ctx.moveTo(-152 * u, 30 * u); ctx.lineTo(-34 * u, -2 * u); ctx.lineTo(34 * u, -2 * u);
+  ctx.lineTo(152 * u, 30 * u); ctx.lineTo(146 * u, 44 * u); ctx.lineTo(30 * u, 24 * u);
+  ctx.lineTo(-30 * u, 24 * u); ctx.lineTo(-146 * u, 44 * u); ctx.closePath(); ctx.fill();
+  // wing stripes + roundels
+  ctx.fillStyle = paint.stripe;
   for (const side of [-1, 1]) {
-    ctx.strokeStyle = '#6d5638'; ctx.lineWidth = 5;
-    ctx.beginPath(); ctx.moveTo(side * 22, 44); ctx.lineTo(side * 62, 84); ctx.stroke();
-    ctx.beginPath(); ctx.moveTo(side * 30, 20); ctx.lineTo(side * 66, 80); ctx.stroke();
-    const fg = ctx.createLinearGradient(0, 78, 0, 104);
-    fg.addColorStop(0, '#e8dcc0'); fg.addColorStop(1, '#a5503c');
-    ctx.beginPath(); ctx.ellipse(side * 68, 92, 52, 13, side * 0.05, 0, TAU); ctx.fillStyle = fg; ctx.fill();
-    ctx.strokeStyle = 'rgba(90,60,40,0.6)'; ctx.lineWidth = 2; ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(side * 118 * u, 21 * u); ctx.lineTo(side * 132 * u, 25 * u);
+    ctx.lineTo(side * 128 * u, 38 * u); ctx.lineTo(side * 114 * u, 33 * u);
+    ctx.closePath(); ctx.fill();
   }
-  // Propeller blur in front of the nose, hinted at the edges of the hull.
-  ctx.save(); ctx.translate(0, -58);
-  ctx.beginPath(); ctx.ellipse(0, 0, 74, 15, 0, 0, TAU);
-  ctx.fillStyle = 'rgba(60,50,45,' + (0.16 + plane.throttle * 0.2) + ')'; ctx.fill();
-  const pa = tGlobal * (18 + plane.throttle * 46);
-  ctx.strokeStyle = 'rgba(70,55,45,0.75)'; ctx.lineWidth = 6; ctx.lineCap = 'round';
-  ctx.beginPath(); ctx.moveTo(Math.cos(pa) * -70, Math.sin(pa) * 13); ctx.lineTo(Math.cos(pa) * 70, Math.sin(pa) * -13); ctx.stroke();
-  ctx.beginPath(); ctx.arc(0, 0, 9, 0, TAU); ctx.fillStyle = '#c8433c'; ctx.fill();
-  ctx.restore();
+  // wing lettering, readable from the chase camera
+  ctx.fillStyle = 'rgba(255,246,224,0.95)'; ctx.textAlign = 'center';
+  ctx.font = `900 ${Math.round(19 * u)}px system-ui, sans-serif`;
+  ctx.save(); ctx.translate(-74 * u, 15 * u); ctx.rotate(0.16);
+  ctx.fillText(ghost ? 'GHOST' : 'EMBER', 0, 0); ctx.restore();
+  ctx.save(); ctx.translate(74 * u, 15 * u); ctx.rotate(-0.16);
+  ctx.fillText(ghost ? 'RIVAL' : '07', 0, 0); ctx.restore();
+  // tailplane
+  ctx.fillStyle = paint.dark;
+  ctx.beginPath();
+  ctx.moveTo(-62 * u, 66 * u); ctx.lineTo(-12 * u, 50 * u); ctx.lineTo(12 * u, 50 * u);
+  ctx.lineTo(62 * u, 66 * u); ctx.lineTo(56 * u, 76 * u); ctx.lineTo(-56 * u, 76 * u);
+  ctx.closePath(); ctx.fill();
+  // fuselage, nose up-screen
+  const body = ctx.createLinearGradient(-26 * u, 0, 26 * u, 0);
+  body.addColorStop(0, paint.dark); body.addColorStop(0.42, paint.light);
+  body.addColorStop(0.62, '#fff2dc'); body.addColorStop(1, paint.dark);
+  ctx.fillStyle = body;
+  ctx.beginPath();
+  ctx.moveTo(0, -86 * u);
+  ctx.bezierCurveTo(24 * u, -70 * u, 27 * u, -26 * u, 20 * u, 26 * u);
+  ctx.bezierCurveTo(15 * u, 58 * u, 8 * u, 78 * u, 0, 82 * u);
+  ctx.bezierCurveTo(-8 * u, 78 * u, -15 * u, 58 * u, -20 * u, 26 * u);
+  ctx.bezierCurveTo(-27 * u, -26 * u, -24 * u, -70 * u, 0, -86 * u);
+  ctx.fill();
+  // cheatline
+  ctx.strokeStyle = paint.stripe; ctx.lineWidth = 5 * u;
+  ctx.beginPath(); ctx.moveTo(-19 * u, 30 * u);
+  ctx.quadraticCurveTo(0, 42 * u, 19 * u, 30 * u); ctx.stroke();
+  // canopy with sky reflection and pilot silhouette
+  const can = ctx.createLinearGradient(0, -58 * u, 0, -6 * u);
+  can.addColorStop(0, '#bfe9ff'); can.addColorStop(0.55, '#3d7ea6'); can.addColorStop(1, '#173a52');
+  ctx.fillStyle = can;
+  ctx.beginPath(); ctx.ellipse(0, -32 * u, 15.5 * u, 27 * u, 0, 0, TAU); ctx.fill();
+  ctx.fillStyle = 'rgba(16,26,44,0.55)';
+  ctx.beginPath(); ctx.ellipse(0, -18 * u, 11 * u, 15 * u, 0, 0, TAU); ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,0.75)';
+  ctx.beginPath(); ctx.ellipse(-6 * u, -44 * u, 4 * u, 11 * u, 0.35, 0, TAU); ctx.fill();
+  // vertical fin + rudder flash
+  ctx.fillStyle = paint.stripe;
+  ctx.beginPath(); ctx.moveTo(-3 * u, 40 * u); ctx.lineTo(0, 78 * u); ctx.lineTo(3 * u, 40 * u);
+  ctx.closePath(); ctx.fill();
+  // propeller blur disc at the nose
+  ctx.fillStyle = 'rgba(255,240,220,0.13)';
+  ctx.beginPath(); ctx.ellipse(0, -84 * u, 44 * u, 7 * u, 0, 0, TAU); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.38)'; ctx.lineWidth = 2 * u;
+  ctx.beginPath(); ctx.ellipse(0, -84 * u, 44 * u, 7 * u, 0, 0, TAU); ctx.stroke();
+  ctx.fillStyle = paint.dark;
+  ctx.beginPath(); ctx.ellipse(0, -84 * u, 8 * u, 6 * u, 0, 0, TAU); ctx.fill();
+  // exhaust stacks + boost flame
+  for (const side of [-1, 1]) {
+    ctx.fillStyle = '#2b2030';
+    ctx.fillRect(side * 17 * u - 3 * u, 34 * u, 6 * u, 12 * u);
+  }
+  if (!ghost && S.boostT > 0) {
+    const fl = (46 + Math.sin(S.t * 41) * 13) * u;
+    const fg = ctx.createLinearGradient(0, 70 * u, 0, 70 * u + fl);
+    fg.addColorStop(0, 'rgba(190,240,255,0.95)');
+    fg.addColorStop(0.4, 'rgba(90,190,255,0.8)');
+    fg.addColorStop(1, 'rgba(40,90,255,0)');
+    ctx.fillStyle = fg;
+    ctx.beginPath(); ctx.moveTo(-9 * u, 72 * u); ctx.lineTo(0, 72 * u + fl);
+    ctx.lineTo(9 * u, 72 * u); ctx.closePath(); ctx.fill();
+  }
+  // nav lights: red port, green starboard, white tail strobe
+  const lights = [[-150, 36, '#ff4040'], [150, 36, '#38ff7a'], [0, 80, '#ffffff']];
+  for (const [lx, ly, col] of lights) {
+    ctx.fillStyle = col; ctx.shadowColor = col; ctx.shadowBlur = 16 * u + 4;
+    ctx.beginPath(); ctx.arc(lx * u, ly * u, 4.6 * u, 0, TAU); ctx.fill();
+  }
+  ctx.shadowBlur = 0;
   ctx.restore();
 }
-
-// ---------- instruments & HUD ----------
-function gauge(x, y, r, label, value01, text, needleColor) {
-  ctx.beginPath(); ctx.arc(x, y, r, 0, TAU);
-  const face = ctx.createRadialGradient(x - r * 0.3, y - r * 0.3, r * 0.15, x, y, r);
-  face.addColorStop(0, '#2e3d55'); face.addColorStop(1, '#101826');
-  ctx.fillStyle = face; ctx.fill();
-  ctx.strokeStyle = '#c9a877'; ctx.lineWidth = 3; ctx.stroke();
-  ctx.strokeStyle = 'rgba(255,233,168,0.9)'; ctx.lineWidth = 1.6;
-  for (let i = 0; i <= 10; i++) {
-    const a = Math.PI * 0.75 + i / 10 * Math.PI * 1.5;
+const PLAYER_PAINT = { light: '#ff8a3d', dark: '#a83226', stripe: '#ffd23e' };
+const RIVAL_PAINT = { light: '#54d8e8', dark: '#17647a', stripe: '#e8fbff' };
+function drawParticles() {
+  for (const p of S.particles) {
+    const q = project(p.x, p.y, p.z);
+    if (!q || q.dz < 8) continue;
+    const a = clamp(p.life / p.max, 0, 1);
+    if (p.kind === 'spark') {
+      ctx.fillStyle = `rgba(255,214,110,${a})`;
+      ctx.beginPath(); ctx.arc(q.x, q.y, clamp(q.s * 1.1, 1.4, 5), 0, TAU); ctx.fill();
+    } else if (p.kind === 'flame') {
+      ctx.fillStyle = `rgba(120,205,255,${a * 0.5})`;
+      ctx.beginPath(); ctx.arc(q.x, q.y, clamp(q.s * 1.2, 1.6, 6) * a + 1, 0, TAU); ctx.fill();
+    } else {
+      ctx.fillStyle = `rgba(255,225,205,${a * 0.34})`;
+      ctx.beginPath(); ctx.arc(q.x, q.y, clamp(q.s * 1.7, 1.6, 9) * (1.6 - a), 0, TAU); ctx.fill();
+    }
+  }
+}
+function drawSpeedLines() {
+  if (S.speed < 112 && S.boostT <= 0) return;
+  const n = S.boostT > 0 ? 34 : 18;
+  ctx.strokeStyle = 'rgba(255,244,225,0.34)'; ctx.lineCap = 'round';
+  for (let i = 0; i < n; i++) {
+    const a = hash(i * 19.7 + Math.floor(S.t * 9)) * TAU;
+    const r0 = 440 + hash(i * 7.1 + Math.floor(S.t * 9)) * 240;
+    const len = 34 + (S.speed - 100) * 0.7;
+    ctx.lineWidth = 2 + hash(i * 3.3) * 2.4;
     ctx.beginPath();
-    ctx.moveTo(x + Math.cos(a) * r * 0.78, y + Math.sin(a) * r * 0.78);
-    ctx.lineTo(x + Math.cos(a) * r * (i % 5 === 0 ? 0.6 : 0.68), y + Math.sin(a) * r * (i % 5 === 0 ? 0.6 : 0.68));
+    ctx.moveTo(W / 2 + Math.cos(a) * r0, H / 2 + Math.sin(a) * r0 * 0.62);
+    ctx.lineTo(W / 2 + Math.cos(a) * (r0 + len), H / 2 + Math.sin(a) * (r0 + len) * 0.62);
     ctx.stroke();
   }
-  const na = Math.PI * 0.75 + clamp(value01, 0, 1) * Math.PI * 1.5;
-  ctx.strokeStyle = needleColor || '#ffd76a'; ctx.lineWidth = 3; ctx.lineCap = 'round';
-  ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + Math.cos(na) * r * 0.72, y + Math.sin(na) * r * 0.72); ctx.stroke();
-  ctx.beginPath(); ctx.arc(x, y, 4, 0, TAU); ctx.fillStyle = '#e8dcc0'; ctx.fill();
-  ctx.fillStyle = '#ffe9a8'; ctx.font = 'bold ' + Math.max(9, r * 0.3) + 'px Georgia'; ctx.textAlign = 'center';
-  ctx.fillText(text, x, y + r * 0.52);
-  ctx.fillStyle = 'rgba(220,232,245,0.85)'; ctx.font = Math.max(8, r * 0.24) + 'px Georgia';
-  ctx.fillText(label, x, y - r * 0.34);
-}
-function attitudeGauge(x, y, r) {
-  ctx.save();
-  ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); ctx.clip();
-  ctx.translate(x, y); ctx.rotate(-plane.roll);
-  const off = clamp(plane.pitch, -0.6, 0.6) * r * 1.1;
-  ctx.fillStyle = '#5d94c4'; ctx.fillRect(-r * 1.5, -r * 1.5 + off, r * 3, r * 1.5);
-  ctx.fillStyle = '#8a6a48'; ctx.fillRect(-r * 1.5, off, r * 3, r * 1.5);
-  ctx.strokeStyle = '#fff3d0'; ctx.lineWidth = 2;
-  ctx.beginPath(); ctx.moveTo(-r * 1.5, off); ctx.lineTo(r * 1.5, off); ctx.stroke();
-  ctx.restore();
-  ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); ctx.strokeStyle = '#c9a877'; ctx.lineWidth = 3; ctx.stroke();
-  ctx.strokeStyle = '#ffd76a'; ctx.lineWidth = 3.4; ctx.lineCap = 'round';
-  ctx.beginPath(); ctx.moveTo(x - r * 0.62, y); ctx.lineTo(x - r * 0.18, y); ctx.lineTo(x, y + r * 0.14);
-  ctx.lineTo(x + r * 0.18, y); ctx.lineTo(x + r * 0.62, y); ctx.stroke();
-  ctx.fillStyle = 'rgba(220,232,245,0.9)'; ctx.font = Math.max(8, r * 0.24) + 'px Georgia'; ctx.textAlign = 'center';
-  ctx.fillText('ATTITUDE', x, y - r * 0.62);
-}
-function compassGauge(x, y, r) {
-  ctx.beginPath(); ctx.arc(x, y, r, 0, TAU);
-  const face = ctx.createRadialGradient(x - r * 0.3, y - r * 0.3, r * 0.15, x, y, r);
-  face.addColorStop(0, '#2e3d55'); face.addColorStop(1, '#101826');
-  ctx.fillStyle = face; ctx.fill(); ctx.strokeStyle = '#c9a877'; ctx.lineWidth = 3; ctx.stroke();
-  const names = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
-  ctx.textAlign = 'center';
-  for (let i = 0; i < 8; i++) {
-    const a = i / 8 * TAU - plane.heading - Math.PI / 2;
-    ctx.fillStyle = i === 0 ? '#ff8a7a' : '#ffe9a8';
-    ctx.font = 'bold ' + Math.max(9, r * 0.3) + 'px Georgia';
-    ctx.fillText(names[i], x + Math.cos(a) * r * 0.66, y + Math.sin(a) * r * 0.66 + 4);
-  }
-  ctx.fillStyle = '#ffd76a';
-  poly([{ x, y: y - r * 0.92 }, { x: x - 6, y: y - r * 0.68 }, { x: x + 6, y: y - r * 0.68 }], '#ffd76a');
-  const hdg = ((plane.heading * 180 / Math.PI) % 360 + 360) % 360;
-  ctx.fillStyle = '#ffe9a8'; ctx.font = 'bold ' + Math.max(9, r * 0.3) + 'px Georgia';
-  ctx.fillText(String(Math.round(hdg)).padStart(3, '0') + '°', x, y + r * 0.42);
 }
 
-function drawCockpit() {
-  if (game.camera !== 'cockpit') return;
-  // Windshield frame + nose + spinning prop arc.
-  ctx.fillStyle = '#233044';
-  poly([{ x: 0, y: 0 }, { x: W * 0.16, y: 0 }, { x: W * 0.07, y: H }, { x: 0, y: H }], '#233044');
-  poly([{ x: W, y: 0 }, { x: W * 0.84, y: 0 }, { x: W * 0.93, y: H }, { x: W, y: H }], '#233044');
-  ctx.fillRect(0, 0, W, H * 0.045);
-  ctx.fillStyle = '#2c3a52'; ctx.fillRect(W / 2 - 7, 0, 14, H * 0.3);
-  const noseY = H * 0.86;
-  const ng = ctx.createLinearGradient(0, noseY - 90, 0, H);
-  ng.addColorStop(0, '#c8433c'); ng.addColorStop(0.4, '#f0dfba'); ng.addColorStop(1, '#8c6a44');
-  ctx.beginPath(); ctx.ellipse(W / 2, H + 30, W * 0.17, H * 0.24, 0, Math.PI, TAU); ctx.fillStyle = ng; ctx.fill();
-  ctx.save(); ctx.translate(W / 2, noseY - 58);
-  ctx.beginPath(); ctx.ellipse(0, 0, W * 0.21, H * 0.05, 0, 0, TAU);
-  ctx.fillStyle = 'rgba(60,50,45,' + (0.13 + plane.throttle * 0.16) + ')'; ctx.fill();
-  const pa = tGlobal * (18 + plane.throttle * 46);
-  ctx.strokeStyle = 'rgba(70,55,45,0.7)'; ctx.lineWidth = 8; ctx.lineCap = 'round';
-  ctx.beginPath(); ctx.moveTo(Math.cos(pa) * -W * 0.2, Math.sin(pa) * H * 0.045);
-  ctx.lineTo(Math.cos(pa) * W * 0.2, Math.sin(pa) * -H * 0.045); ctx.stroke();
+/* ---------------- HUD ---------------- */
+function panel(x, y, w, h, r) {
+  ctx.beginPath(); ctx.roundRect(x, y, w, h, r || 14);
+  ctx.fillStyle = 'rgba(18,8,26,0.66)'; ctx.fill();
+  ctx.strokeStyle = 'rgba(255,196,110,0.55)'; ctx.lineWidth = 1.6; ctx.stroke();
+}
+function hudText(txt, x, y, size, col, align, weight) {
+  ctx.fillStyle = col || '#fff4e0'; ctx.textAlign = align || 'left';
+  ctx.font = `${weight || 800} ${size}px system-ui, sans-serif`;
+  ctx.fillText(txt, x, y);
+}
+const heading = () => Math.round(((S.vx * 0.55) % 360 + 360) % 360);
+function drawCompass() {
+  panel(W / 2 - 190, 14, 380, 46, 12);
+  const hdg = heading();
+  ctx.save(); ctx.beginPath(); ctx.roundRect(W / 2 - 182, 18, 364, 38, 9); ctx.clip();
+  for (let abs = Math.floor((hdg - 70) / 5) * 5; abs <= hdg + 70; abs += 5) {
+    const deg = ((abs % 360) + 360) % 360;
+    const x = W / 2 + (abs - hdg) * 2.55;
+    const major = deg % 30 === 0;
+    ctx.strokeStyle = major ? '#ffd76a' : 'rgba(255,240,220,0.55)';
+    ctx.lineWidth = major ? 2.4 : 1.4;
+    ctx.beginPath(); ctx.moveTo(x, 50); ctx.lineTo(x, major ? 34 : 42); ctx.stroke();
+    if (major) {
+      const label = { 0: 'N', 30: '03', 60: '06', 90: 'E', 120: '12', 150: '15',
+                      180: 'S', 210: '21', 240: '24', 270: 'W', 300: '30', 330: '33' }[deg];
+      hudText(label, x, 31, 15, deg === 0 ? '#ff9e5e' : '#fff4e0', 'center', 900);
+    }
+  }
   ctx.restore();
-  // Gunsight-style mail reticle.
-  ctx.strokeStyle = 'rgba(255,215,106,0.9)'; ctx.lineWidth = 2;
-  ctx.beginPath(); ctx.arc(W / 2, H * 0.44, 26, 0, TAU); ctx.stroke();
+  ctx.fillStyle = '#ffd23e';
+  ctx.beginPath(); ctx.moveTo(W / 2 - 7, 5); ctx.lineTo(W / 2 + 7, 5);
+  ctx.lineTo(W / 2, 15); ctx.closePath(); ctx.fill();
+}
+function drawMinimap() {
+  const mx = W - 196, my = H - 252, mw = 172, mh = 228;
+  panel(mx, my, mw, mh, 14);
+  hudText('EMBER CANYON', mx + mw / 2, my + 24, 14, '#ffd76a', 'center', 900);
+  const mapX = x => mx + mw / 2 + x * 0.62;
+  const mapY = z => my + mh - 18 - (z / COURSE_END) * (mh - 56);
+  // mesa blobs behind the course ribbon
+  for (let i = 0; i < 14; i++) {
+    ctx.fillStyle = i % 2 ? 'rgba(150,70,70,0.20)' : 'rgba(110,52,84,0.24)';
+    ctx.beginPath();
+    ctx.ellipse(mx + 22 + hash(i * 7.3) * (mw - 44), my + 44 + hash(i * 3.9) * (mh - 70),
+                16 + hash(i) * 22, 11 + hash(i * 5) * 15, 0, 0, TAU);
+    ctx.fill();
+  }
+  // canyon ribbon
+  ctx.strokeStyle = 'rgba(255,150,90,0.55)'; ctx.lineWidth = 27; ctx.lineCap = 'round';
   ctx.beginPath();
-  ctx.moveTo(W / 2 - 44, H * 0.44); ctx.lineTo(W / 2 - 14, H * 0.44);
-  ctx.moveTo(W / 2 + 14, H * 0.44); ctx.lineTo(W / 2 + 44, H * 0.44);
-  ctx.moveTo(W / 2, H * 0.44 - 44); ctx.lineTo(W / 2, H * 0.44 - 14);
-  ctx.stroke();
-}
-
-function drawPanel() {
-  const panelH = game.camera === 'cockpit' ? H * 0.30 : H * 0.185;
-  const y0 = H - panelH;
-  const g = ctx.createLinearGradient(0, y0, 0, H);
-  g.addColorStop(0, '#3a2c20'); g.addColorStop(0.12, '#54402c'); g.addColorStop(1, '#241a12');
-  ctx.fillStyle = g; ctx.fillRect(0, y0, W, panelH);
-  ctx.fillStyle = '#c9a877'; ctx.fillRect(0, y0, W, 3);
-  // Rivets + brass placard.
-  ctx.fillStyle = '#d9bc8a';
-  for (let x = 26; x < W; x += 74) { ctx.beginPath(); ctx.arc(x, y0 + 14, 3, 0, TAU); ctx.fill(); }
-  const r = Math.min(panelH * 0.36, 62);
-  const cy = y0 + panelH * 0.56;
-  const altFt = Math.max(0, Math.round(plane.y * 6.5));
-  const spdKt = Math.round(plane.speed * 1.55);
-  gauge(W * 0.16, cy, r, 'AIRSPEED', plane.speed / 118, spdKt + ' kt');
-  attitudeGauge(W * 0.335, cy, r);
-  gauge(W * 0.51, cy, r, 'ALTIMETER', plane.y / 620, altFt + ' ft', '#8ef2ff');
-  compassGauge(W * 0.685, cy, r);
-  gauge(W * 0.86, cy, r, 'CLIMB', 0.5 + clamp(plane.vy / 60, -0.5, 0.5),
-        (plane.vy >= 0 ? '+' : '') + Math.round(plane.vy * 22) + ' fpm', '#9dffb0');
-  // Throttle quadrant + warning lamps between the dials.
-  const tx = W * 0.595, ty = y0 + panelH * 0.30, th = panelH * 0.52;
-  ctx.fillStyle = '#191008'; ctx.fillRect(tx - 7, ty, 14, th);
-  ctx.fillStyle = '#c8433c'; ctx.fillRect(tx - 13, ty + th * (1 - plane.throttle) - 6, 26, 12);
-  ctx.fillStyle = '#ffe9a8'; ctx.font = 'bold 10px Georgia'; ctx.textAlign = 'center';
-  ctx.fillText('THR', tx, ty - 6);
-  const stall = plane.speed < 34 && game.mode === 'play';
-  const lamps = [['STALL', stall, '#ff5a4e'], ['GUST', Math.abs(game.gust) > 4.5, '#ffb84e'], ['MAIL', game.ringIndex < 12, '#8ef2ff']];
-  lamps.forEach(([label, on, col], i) => {
-    const lx = W * 0.245 + i * 0; // stacked beside attitude dial
-    const ly = y0 + panelH * (0.26 + i * 0.26);
-    ctx.beginPath(); ctx.arc(lx, ly, 7, 0, TAU);
-    ctx.fillStyle = on && Math.sin(tGlobal * 8) > -0.4 ? col : '#3a3f4a'; ctx.fill();
-    ctx.strokeStyle = '#c9a877'; ctx.lineWidth = 1.6; ctx.stroke();
-    ctx.fillStyle = '#e8dcc0'; ctx.font = 'bold 9px Georgia'; ctx.textAlign = 'left';
-    ctx.fillText(label, lx + 11, ly + 3);
-  });
-  if (game.camera === 'cockpit') {
-    // Yoke that mirrors your roll/pitch inputs.
-    const yx = W / 2, yy = H - panelH * 0.16;
-    ctx.save(); ctx.translate(yx, yy); ctx.rotate(plane.roll * 0.8);
-    ctx.strokeStyle = '#191008'; ctx.lineWidth = 13; ctx.lineCap = 'round';
-    ctx.beginPath(); ctx.moveTo(-86, 0); ctx.quadraticCurveTo(0, 34, 86, 0); ctx.stroke();
-    ctx.strokeStyle = '#6d4c33'; ctx.lineWidth = 9;
-    ctx.beginPath(); ctx.moveTo(-86, 0); ctx.quadraticCurveTo(0, 34, 86, 0); ctx.stroke();
-    ctx.beginPath(); ctx.arc(0, 20, 17, 0, TAU); ctx.fillStyle = '#c8433c'; ctx.fill();
-    ctx.fillStyle = '#fff7e0'; ctx.font = 'bold 15px Georgia'; ctx.textAlign = 'center'; ctx.fillText('✉', 0, 26);
-    ctx.restore();
-    ctx.fillStyle = '#d9bc8a'; ctx.font = 'italic 13px Georgia'; ctx.textAlign = 'center';
-    ctx.fillText('“Pelita” — Royal Dawn Mail Service · est. first light', W / 2, y0 + 30);
+  for (let z = 0; z <= COURSE_END; z += 220) {
+    const px = mapX(Math.sin(z * 0.0016 + 0.8) * 16);
+    if (z === 0) ctx.moveTo(px, mapY(z)); else ctx.lineTo(px, mapY(z));
   }
+  ctx.stroke();
+  ctx.strokeStyle = 'rgba(255,205,140,0.85)'; ctx.lineWidth = 2;
+  ctx.beginPath();
+  for (let z = 0; z <= COURSE_END; z += 220) {
+    const px = mapX(Math.sin(z * 0.0016 + 0.8) * 16);
+    if (z === 0) ctx.moveTo(px, mapY(z)); else ctx.lineTo(px, mapY(z));
+  }
+  ctx.stroke();
+  for (const r of RINGS) {
+    ctx.fillStyle = r.i < S.ring ? 'rgba(140,255,170,0.9)'
+      : r.i === S.ring ? '#ffd23e' : r.boost ? '#54e0ff' : 'rgba(255,220,170,0.75)';
+    ctx.beginPath(); ctx.arc(mapX(r.x), mapY(r.z), r.i === S.ring ? 5.5 : 3.6, 0, TAU); ctx.fill();
+  }
+  // runway
+  ctx.fillStyle = '#e8fbff';
+  ctx.fillRect(mapX(0) - 3, mapY(COURSE_END), 6, mapY(RUNWAY_Z) - mapY(COURSE_END));
+  hudText('07', mapX(0) + 12, mapY(RUNWAY_Z) + 4, 13, '#e8fbff', 'left', 900);
+  // rival + player arrows
+  const arrow = (x, z, col) => {
+    ctx.save(); ctx.translate(mapX(x), mapY(z)); ctx.fillStyle = col;
+    ctx.beginPath(); ctx.moveTo(0, -8); ctx.lineTo(5.5, 6); ctx.lineTo(0, 2.6);
+    ctx.lineTo(-5.5, 6); ctx.closePath(); ctx.fill(); ctx.restore();
+  };
+  arrow(S.rivalX, clamp(S.rivalZ, 0, COURSE_END), '#54e0ff');
+  arrow(S.x, clamp(S.z, 0, COURSE_END), '#ffd23e');
 }
-
 function drawHUD() {
-  const altFt = Math.max(0, Math.round(plane.y * 6.5));
-  const spdKt = Math.round(plane.speed * 1.55);
-  const hdg = ((plane.heading * 180 / Math.PI) % 360 + 360) % 360;
-  // Top instrument ribbon: altitude, speed, heading always readable.
-  ctx.fillStyle = 'rgba(12,22,38,0.72)';
-  const bw = Math.min(W * 0.94, 980), bx = (W - bw) / 2;
-  ctx.beginPath(); ctx.roundRect(bx, 12, bw, 58, 12); ctx.fill();
-  ctx.strokeStyle = 'rgba(255,215,106,0.65)'; ctx.lineWidth = 1.6; ctx.stroke();
-  const cells = [
-    ['ALTITUDE', altFt + ' ft'], ['SPEED', spdKt + ' kt'],
-    ['HEADING', String(Math.round(hdg)).padStart(3, '0') + '°'],
-    ['RINGS', Math.min(game.ringIndex, 12) + ' / 12'],
-    ['SCORE', game.score.toLocaleString('en-US')],
-    ['POST BOAT', Math.floor(game.timeLeft / 60) + ':' + String(Math.floor(game.timeLeft % 60)).padStart(2, '0')],
-    ['WIND', Math.round(game.wind * 2.2) + ' kt'],
-  ];
-  cells.forEach(([label, value], i) => {
-    const x = bx + bw * (i + 0.5) / cells.length;
-    ctx.fillStyle = 'rgba(180,205,230,0.9)'; ctx.font = 'bold 10px Georgia'; ctx.textAlign = 'center';
-    ctx.fillText(label, x, 32);
-    ctx.fillStyle = label === 'POST BOAT' && game.timeLeft < 60 ? '#ff8a7a' : '#ffe9a8';
-    ctx.font = 'bold 21px Georgia'; ctx.fillText(value, x, 58);
-  });
-  // Hull bar + combo.
-  ctx.fillStyle = 'rgba(12,22,38,0.66)';
-  ctx.beginPath(); ctx.roundRect(16, 84, 190, 44, 10); ctx.fill();
-  ctx.fillStyle = '#dcebf5'; ctx.font = 'bold 10px Georgia'; ctx.textAlign = 'left';
-  ctx.fillText('HULL', 28, 102);
-  ctx.fillStyle = '#3a3f4a'; ctx.fillRect(28, 108, 166, 10);
-  ctx.fillStyle = game.hull > 45 ? '#59d98c' : '#ff8a5a';
-  ctx.fillRect(28, 108, 166 * clamp(game.hull / 100, 0, 1), 10);
-  if (game.combo > 1) {
-    ctx.fillStyle = '#ffd76a'; ctx.font = 'bold 19px Georgia'; ctx.textAlign = 'right';
-    ctx.fillText('COMBO ×' + game.combo, W - 24, 108);
+  // top-left flight data: altitude, speed, heading — big and readable
+  panel(18, 14, 300, 96, 14);
+  const altFt = Math.round(S.y * 38), spdKt = Math.round(S.speed);
+  hudText('ALT', 38, 44, 15, '#ffb98a', 'left', 900);
+  hudText(`${altFt.toLocaleString()} ft`, 92, 48, 30, '#ffffff', 'left', 900);
+  hudText('SPD', 38, 82, 15, '#ffb98a', 'left', 900);
+  hudText(`${spdKt} kt`, 92, 86, 30, S.stall ? '#ff5a4e' : '#ffffff', 'left', 900);
+  hudText(`HDG ${String(heading()).padStart(3, '0')}°`, 212, 86, 19, '#ffd76a', 'left', 900);
+  if (S.boostT > 0) hudText('BOOST', 212, 46, 18, '#54e0ff', 'left', 900);
+  drawCompass();
+  // top-right score block
+  panel(W - 318, 14, 300, 96, 14);
+  hudText('SCORE', W - 298, 44, 15, '#ffb98a', 'left', 900);
+  hudText(S.score.toLocaleString(), W - 298, 82, 36, '#ffd23e', 'left', 900);
+  hudText(`COMBO x${S.combo}`, W - 148, 46, 20, S.combo > 2 ? '#54e0ff' : '#fff4e0', 'left', 900);
+  hudText(fmtTime(S.raceT), W - 148, 82, 24, '#ffffff', 'left', 900);
+  // bottom-left throttle + hull
+  panel(18, H - 108, 252, 90, 14);
+  hudText('THROTTLE', 38, H - 78, 14, '#ffb98a', 'left', 900);
+  ctx.fillStyle = 'rgba(255,255,255,0.18)';
+  ctx.beginPath(); ctx.roundRect(38, H - 68, 160, 14, 7); ctx.fill();
+  const tg = ctx.createLinearGradient(38, 0, 198, 0);
+  tg.addColorStop(0, '#ffb84e'); tg.addColorStop(1, '#ff5a3c');
+  ctx.fillStyle = tg;
+  ctx.beginPath(); ctx.roundRect(38, H - 68, 160 * S.throttle, 14, 7); ctx.fill();
+  hudText(`${Math.round(S.throttle * 100)}%`, 208, H - 55, 17, '#ffffff', 'left', 900);
+  hudText('HULL', 38, H - 32, 14, '#ffb98a', 'left', 900);
+  for (let i = 0; i < 3; i++) {
+    ctx.fillStyle = i < S.hull ? '#5cff96' : 'rgba(255,255,255,0.16)';
+    ctx.beginPath(); ctx.roundRect(92 + i * 42, H - 44, 34, 14, 5); ctx.fill();
   }
-  // Direction arrow to the next ring (or home runway).
-  const target = rings[game.ringIndex] || { x: RUNWAY.x, y: 40, z: RUNWAY.z };
-  const bearing = Math.atan2(target.x - plane.x, target.z - plane.z);
-  const rel = wrapAngle(bearing - plane.heading);
-  const dist = Math.hypot(target.x - plane.x, target.z - plane.z);
-  const ax = W / 2, ay = 104;
-  ctx.save(); ctx.translate(ax, ay); ctx.rotate(rel);
-  ctx.fillStyle = game.ringIndex >= 12 ? '#8dffbe' : '#ffd76a';
-  poly([{ x: 0, y: -17 }, { x: 10, y: 9 }, { x: 0, y: 3 }, { x: -10, y: 9 }], ctx.fillStyle);
-  ctx.restore();
-  ctx.fillStyle = '#fff7e0'; ctx.font = 'bold 13px Georgia'; ctx.textAlign = 'center';
-  ctx.fillText((game.ringIndex >= 12 ? 'RUNWAY ' : 'RING ' + (game.ringIndex + 1) + ' · ') + Math.round(dist) + ' m', ax, ay + 34);
-  // Minimap: archipelago, course, plane.
-  const mw = 148, mx = W - mw - 16, my = 84;
-  ctx.fillStyle = 'rgba(14,42,66,0.78)';
-  ctx.beginPath(); ctx.roundRect(mx, my, mw, mw * 1.24, 12); ctx.fill();
-  ctx.strokeStyle = 'rgba(255,215,106,0.55)'; ctx.stroke();
-  ctx.save(); ctx.beginPath(); ctx.roundRect(mx, my, mw, mw * 1.24, 12); ctx.clip();
-  const mapX = x => mx + (x + 2600) / 5200 * mw;
-  const mapY = z => my + mw * 1.24 - (z + 500) / 6400 * mw * 1.24;
-  for (const isle of ISLANDS) {
-    ctx.beginPath(); ctx.ellipse(mapX(isle.x), mapY(isle.z), isle.r / 5200 * mw, isle.r / 6400 * mw * 1.24, 0, 0, TAU);
-    ctx.fillStyle = isle.volcano ? '#8a5a48' : '#4d8a5a'; ctx.fill();
+  drawMinimap();
+  // ring progress pips, bottom centre
+  const pw = 12 * 30;
+  panel(W / 2 - pw / 2 - 18, H - 62, pw + 36, 46, 12);
+  for (let i = 0; i < 12; i++) {
+    const x = W / 2 - pw / 2 + i * 30 + 15, y = H - 39;
+    ctx.strokeStyle = i < S.ring ? '#5cff96' : i === S.ring ? '#ffd23e'
+      : RINGS[i].boost ? '#54e0ff' : 'rgba(255,240,220,0.55)';
+    ctx.lineWidth = i === S.ring ? 4 : 2.6;
+    ctx.beginPath(); ctx.arc(x, y, 9.5, 0, TAU); ctx.stroke();
+    if (i < S.ring) { ctx.fillStyle = '#5cff96'; ctx.beginPath();
+      ctx.arc(x, y, 3.6, 0, TAU); ctx.fill(); }
   }
-  ctx.strokeStyle = 'rgba(255,215,106,0.8)'; ctx.lineWidth = 1.6; ctx.beginPath();
-  rings.forEach((r, i) => i ? ctx.lineTo(mapX(r.x), mapY(r.z)) : ctx.moveTo(mapX(r.x), mapY(r.z)));
+  // centre reticle + next-ring direction arrow
+  ctx.strokeStyle = 'rgba(255,244,224,0.85)'; ctx.lineWidth = 2.2;
+  ctx.beginPath(); ctx.arc(W / 2, H * 0.47, 17, 0, TAU); ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(W / 2 - 30, H * 0.47); ctx.lineTo(W / 2 - 21, H * 0.47);
+  ctx.moveTo(W / 2 + 21, H * 0.47); ctx.lineTo(W / 2 + 30, H * 0.47);
+  ctx.moveTo(W / 2, H * 0.47 - 30); ctx.lineTo(W / 2, H * 0.47 - 21);
   ctx.stroke();
-  rings.forEach((r, i) => {
-    ctx.beginPath(); ctx.arc(mapX(r.x), mapY(r.z), i === game.ringIndex ? 5 : 3, 0, TAU);
-    ctx.fillStyle = r.done ? '#59d98c' : i === game.ringIndex ? '#ffd76a' : '#8ef2ff'; ctx.fill();
-  });
-  ctx.save(); ctx.translate(mapX(plane.x), mapY(plane.z)); ctx.rotate(plane.heading);
-  poly([{ x: 0, y: -8 }, { x: 5, y: 6 }, { x: 0, y: 2 }, { x: -5, y: 6 }], '#ffffff');
-  ctx.restore();
-  ctx.restore();
-  ctx.fillStyle = '#dcebf5'; ctx.font = 'bold 9px Georgia'; ctx.textAlign = 'center';
-  ctx.fillText('PELITA ARCHIPELAGO', mx + mw / 2, my + 14);
-  // Message banner + score popups.
-  if (game.messageT > 0 && game.message) {
-    ctx.globalAlpha = clamp(game.messageT, 0, 1);
-    ctx.fillStyle = 'rgba(12,22,38,0.68)';
-    const tw = ctx.measureText(game.message).width;
-    ctx.font = 'italic 19px Georgia';
-    const wdt = Math.min(W * 0.9, ctx.measureText(game.message).width + 44);
-    ctx.beginPath(); ctx.roundRect((W - wdt) / 2, H * 0.245, wdt, 38, 19); ctx.fill();
-    ctx.fillStyle = '#fff3d0'; ctx.textAlign = 'center';
-    ctx.fillText(game.message, W / 2, H * 0.245 + 26);
-    ctx.globalAlpha = 1;
+  const ring = RINGS[S.ring];
+  if (ring) {
+    const p = project(ring.x, ring.y, ring.z);
+    if (p && (p.x < 60 || p.x > W - 60 || p.y < 90 || p.y > H - 120)) {
+      const a = Math.atan2(p.y - H * 0.47, p.x - W / 2);
+      const ax = W / 2 + Math.cos(a) * 74, ay = H * 0.47 + Math.sin(a) * 74;
+      ctx.save(); ctx.translate(ax, ay); ctx.rotate(a);
+      ctx.fillStyle = ring.boost ? '#54e0ff' : '#ffd23e';
+      ctx.beginPath(); ctx.moveTo(15, 0); ctx.lineTo(-9, -9); ctx.lineTo(-4, 0);
+      ctx.lineTo(-9, 9); ctx.closePath(); ctx.fill(); ctx.restore();
+    }
   }
-  game.popups.forEach((p, i) => {
-    ctx.globalAlpha = 1 - p.t / 1.8;
-    ctx.fillStyle = p.color; ctx.font = 'bold 27px Georgia'; ctx.textAlign = 'center';
-    ctx.fillText(p.text, W / 2, H * 0.30 + i * 34 - p.t * 26);
+  // message banner + score popups
+  if (S.msgT > 0 && S.msg) {
+    ctx.font = '900 31px system-ui, sans-serif';
+    const tw = ctx.measureText(S.msg).width;
+    panel(W / 2 - tw / 2 - 26, 76, tw + 52, 52, 14);
+    hudText(S.msg, W / 2, 112, 31, '#ffd76a', 'center', 900);
+  }
+  const pops = S.shot && S.popup ? [{ text: S.popup, t: 0.35 }] : S.popups;
+  pops.forEach((p, i) => {
+    const a = clamp(1.6 - p.t, 0, 1);
+    ctx.globalAlpha = a;
+    hudText(p.text, W / 2, 196 + i * 38 - p.t * 26, 30, '#ffffff', 'center', 900);
     ctx.globalAlpha = 1;
   });
+  if (S.stall && S.mode === 'play' && Math.sin(S.t * 9) > -0.2) {
+    hudText('⚠ STALL — NOSE DOWN, ADD POWER', W / 2, H - 96, 26, '#ff5a4e', 'center', 900);
+  }
+  const gap = Math.round(S.rivalZ - S.z);
+  hudText(gap >= 0 ? `RIVAL +${gap} m` : `RIVAL ${gap} m — YOU LEAD`,
+          W - 110, H - 268, 16, '#54e0ff', 'center', 900);
 }
-
-function overlayPanel(title, lines, footer) {
-  ctx.fillStyle = 'rgba(8,16,30,0.55)'; ctx.fillRect(0, 0, W, H);
-  const pw = Math.min(W * 0.86, 720), ph = Math.min(H * 0.8, 470);
-  const px = (W - pw) / 2, py = (H - ph) / 2;
-  const g = ctx.createLinearGradient(0, py, 0, py + ph);
-  g.addColorStop(0, 'rgba(24,40,64,0.96)'); g.addColorStop(1, 'rgba(14,26,44,0.96)');
-  ctx.fillStyle = g; ctx.beginPath(); ctx.roundRect(px, py, pw, ph, 20); ctx.fill();
-  ctx.strokeStyle = '#c9a877'; ctx.lineWidth = 2.4; ctx.stroke();
-  ctx.fillStyle = '#ffd76a'; ctx.font = 'bold 44px Georgia'; ctx.textAlign = 'center';
-  ctx.fillText(title, W / 2, py + 68);
-  ctx.fillStyle = '#f3e9d2'; ctx.font = '18px Georgia';
-  lines.forEach((line, i) => ctx.fillText(line, W / 2, py + 116 + i * 30));
-  ctx.fillStyle = '#8ef2ff'; ctx.font = 'bold 19px Georgia';
-  ctx.fillText(footer, W / 2, py + ph - 34);
+function drawCockpit() {
+  // windshield pillars + glareshield
+  ctx.fillStyle = '#241226';
+  ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(150, 0); ctx.lineTo(240, H);
+  ctx.lineTo(0, H); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(W, 0); ctx.lineTo(W - 150, 0); ctx.lineTo(W - 240, H);
+  ctx.lineTo(W, H); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#2e1830'; ctx.fillRect(0, 0, W, 34);
+  // nose + prop blur ahead
+  ctx.fillStyle = '#a83226';
+  ctx.beginPath(); ctx.ellipse(W / 2, H * 0.685, 64, 22, 0, 0, TAU); ctx.fill();
+  ctx.fillStyle = 'rgba(255,240,220,0.16)';
+  ctx.beginPath(); ctx.ellipse(W / 2, H * 0.635, 150, 18, 0, 0, TAU); ctx.fill();
+  // instrument panel with lit gauges
+  const py = H - 222;
+  const pg = ctx.createLinearGradient(0, py, 0, H);
+  pg.addColorStop(0, '#3a2138'); pg.addColorStop(1, '#1c0f22');
+  ctx.fillStyle = pg;
+  ctx.beginPath(); ctx.moveTo(120, H); ctx.lineTo(190, py + 26);
+  ctx.quadraticCurveTo(W / 2, py - 34, W - 190, py + 26); ctx.lineTo(W - 120, H);
+  ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,190,110,0.7)'; ctx.lineWidth = 2.4; ctx.stroke();
+  const gauge = (x, y, r, frac, label, val, col) => {
+    ctx.fillStyle = '#120a18'; ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); ctx.fill();
+    ctx.strokeStyle = 'rgba(255,205,140,0.9)'; ctx.lineWidth = 3; ctx.stroke();
+    for (let i = 0; i <= 10; i++) {
+      const a = Math.PI * 0.75 + i / 10 * Math.PI * 1.5;
+      ctx.strokeStyle = i > 8 ? '#ff5a4e' : 'rgba(255,240,220,0.8)'; ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(x + Math.cos(a) * r * 0.80, y + Math.sin(a) * r * 0.80);
+      ctx.lineTo(x + Math.cos(a) * r * 0.93, y + Math.sin(a) * r * 0.93); ctx.stroke();
+    }
+    const na = Math.PI * 0.75 + clamp(frac, 0, 1) * Math.PI * 1.5;
+    ctx.strokeStyle = col; ctx.lineWidth = 4.4; ctx.lineCap = 'round';
+    ctx.shadowColor = col; ctx.shadowBlur = 10;
+    ctx.beginPath(); ctx.moveTo(x, y);
+    ctx.lineTo(x + Math.cos(na) * r * 0.78, y + Math.sin(na) * r * 0.78); ctx.stroke();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = '#ffd76a'; ctx.beginPath(); ctx.arc(x, y, 5.5, 0, TAU); ctx.fill();
+    hudText(label, x, y + r * 0.54, 13, '#ffb98a', 'center', 900);
+    hudText(val, x, y - r * 0.42, 17, '#ffffff', 'center', 900);
+  };
+  gauge(392, py + 96, 62, S.speed / 170, 'AIRSPEED KT', String(Math.round(S.speed)), '#ffd23e');
+  gauge(540, py + 88, 70, 0.5 + S.bank * 0.42, 'ATTITUDE', `${Math.round(S.bank * 57)}°`, '#54e0ff');
+  gauge(692, py + 96, 62, (S.y * 38) / 6000, 'ALTIMETER FT',
+        Math.round(S.y * 38).toLocaleString(), '#5cff96');
+  gauge(828, py + 96, 62, heading() / 360, 'HEADING', `${String(heading()).padStart(3, '0')}°`, '#ff9e5e');
+  gauge(958, py + 96, 56, S.throttle, 'THROTTLE', `${Math.round(S.throttle * 100)}%`, '#ff5a3c');
+  // attitude horizon ball detail
+  ctx.save(); ctx.beginPath(); ctx.arc(540, py + 88, 52, 0, TAU); ctx.clip();
+  ctx.translate(540, py + 88); ctx.rotate(-S.bank * 0.8);
+  ctx.fillStyle = 'rgba(84,180,230,0.5)'; ctx.fillRect(-60, -60 + S.pitch * 14, 120, 60);
+  ctx.fillStyle = 'rgba(200,110,60,0.55)'; ctx.fillRect(-60, S.pitch * 14, 120, 60);
+  ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2.6;
+  ctx.beginPath(); ctx.moveTo(-44, S.pitch * 14); ctx.lineTo(44, S.pitch * 14); ctx.stroke();
+  ctx.restore();
+  // yoke
+  ctx.strokeStyle = '#160a1c'; ctx.lineWidth = 17; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(W / 2 - 96, H - 6);
+  ctx.quadraticCurveTo(W / 2 - 60, py + 128, W / 2, py + 138);
+  ctx.quadraticCurveTo(W / 2 + 60, py + 128, W / 2 + 96, H - 6); ctx.stroke();
+  ctx.strokeStyle = '#4a2a44'; ctx.lineWidth = 7;
+  ctx.beginPath(); ctx.moveTo(W / 2 - 96, H - 10);
+  ctx.quadraticCurveTo(W / 2 - 60, py + 124, W / 2, py + 134);
+  ctx.quadraticCurveTo(W / 2 + 60, py + 124, W / 2 + 96, H - 10); ctx.stroke();
+  // warning lamps row
+  const lamps = [['STALL', S.stall, '#ff5a4e'], ['BOOST', S.boostT > 0, '#54e0ff'],
+                 ['GEAR', S.ring >= 12, '#5cff96'], ['RIVAL', S.rivalZ > S.z, '#ffd23e']];
+  lamps.forEach(([label, on, col], i) => {
+    const x = 452 + i * 128, y = py + 16;
+    ctx.fillStyle = on ? col : 'rgba(255,255,255,0.13)';
+    if (on) { ctx.shadowColor = col; ctx.shadowBlur = 16; }
+    ctx.beginPath(); ctx.roundRect(x - 46, y - 13, 92, 26, 7); ctx.fill();
+    ctx.shadowBlur = 0;
+    hudText(label, x, y + 6, 14, on ? '#1c0f22' : 'rgba(255,240,220,0.5)', 'center', 900);
+  });
 }
-function drawOverlays() {
-  if (game.mode === 'title') overlayPanel('DAWN MAIL RUN', [
-    'Pelita Archipelago · first light · one seaplane, twelve harbour rings.',
-    'Thread every gold ring to deliver the morning post, ride the gust',
-    'fronts around Gunung Api, then land gently on the lighthouse runway',
-    'before the post boat sails in five minutes.',
+function drawTitle() {
+  ctx.fillStyle = 'rgba(16,6,24,0.42)'; ctx.fillRect(0, 0, W, H);
+  panel(70, 88, 600, 524, 22);
+  hudText('EMBER', 112, 208, 92, '#ffd23e', 'left', 900);
+  hudText('CANYON', 112, 292, 92, '#ff8a3d', 'left', 900);
+  hudText('SUNSET RING RACE', 116, 338, 30, '#54e0ff', 'left', 900);
+  const lines = [
+    'Twelve glowing rings down a strata canyon at dusk.',
+    'Beat the rival ghost, burn the cyan boost gates,',
+    'thread the stone arch, then land on runway 07.',
     '',
-    '← → or A/D bank · ↑ ↓ or W/S pitch (pull back to climb)',
-    'Shift / Ctrl throttle · Space full power · drag mouse to steer',
-    'C cockpit/chase · P pause · H help · M sound · R restart',
-    'Centre hits and combos pay more. Mind the stall below 53 kt!',
-  ], 'Press ENTER or click to take off ✉');
-  else if (game.mode === 'help') overlayPanel('PILOT’S NOTES', [
-    'Bank with ← → / A D — the turn follows the bank.',
-    'Pull ↓ / S to climb, push ↑ / W to dive, like a real stick.',
-    'Shift raises the throttle, Ctrl lowers it, Space is full power.',
-    'Drag the mouse to steer; C swaps chase and cockpit views.',
-    'Gold ring next, blue rings later, green hoops mark final approach.',
-    'Water landings on the floats are safe if slow and gentle;',
-    'island peaks and hard arrivals cost hull. Three knocks end the run.',
-    'Land on runway 07 after ring 12 for the time-and-hull bonus.',
-  ], 'Press H to return to the sky');
-  else if (game.mode === 'paused') overlayPanel('HOLDING PATTERN', [
-    'The dawn waits for no pilot — except this one.',
-    'Score ' + game.score.toLocaleString('en-US') + ' · rings ' + Math.min(game.ringIndex, 12) + ' / 12',
-  ], 'Press P to resume');
-  else if (game.mode === 'won') overlayPanel('POST DELIVERED! ✉', [
-    'Twelve harbours, one sunrise, every letter home.',
-    'Final score: ' + game.score.toLocaleString('en-US'),
-    'Best combo ×' + game.bestCombo + ' · near misses ' + game.nearMisses +
-      ' · hull ' + Math.round(game.hull) + '%',
-    'Time to spare: ' + Math.floor(game.timeLeft / 60) + ':' + String(Math.floor(game.timeLeft % 60)).padStart(2, '0'),
-  ], 'Press ENTER to fly the dawn run again');
-  else if (game.mode === 'crashed') overlayPanel('THE MAIL GOES BY BOAT…', [
-    game.message || 'The run ends in the swell.',
-    'Rings delivered: ' + game.mailDelivered + ' / 12 · score ' + game.score.toLocaleString('en-US'),
-    'Best combo ×' + game.bestCombo + ' · near misses ' + game.nearMisses,
-  ], 'Press ENTER to try the dawn run again');
+    '← → / A D   bank        ↓ ↑ / S W   climb · dive',
+    'SHIFT / CTRL  throttle    SPACE  boost',
+    'Drag mouse to steer · C cockpit · P pause · R restart',
+  ];
+  lines.forEach((l, i) => hudText(l, 116, 386 + i * 27, 20, '#fff4e0', 'left', 700));
+  const pulse = 0.75 + Math.sin(S.t * 4) * 0.25;
+  ctx.globalAlpha = pulse;
+  hudText('▶  PRESS ENTER OR CLICK TO FLY', 116, 588, 27, '#5cff96', 'left', 900);
+  ctx.globalAlpha = 1;
+}
+function drawFinish() {
+  ctx.fillStyle = 'rgba(16,6,24,0.52)'; ctx.fillRect(0, 0, W, H);
+  panel(W / 2 - 360, 150, 720, 420, 22);
+  hudText(S.finished ? '🏆  RACE COMPLETE' : 'EMBER DOWN', W / 2, 248, 54,
+          S.finished ? '#ffd23e' : '#ff8a7a', 'center', 900);
+  hudText(S.landMsg, W / 2, 306, 21, '#fff4e0', 'center', 700);
+  hudText(`SCORE  ${S.score.toLocaleString()}`, W / 2, 376, 44, '#ffffff', 'center', 900);
+  hudText(`TIME ${fmtTime(S.raceT)}   ·   BEST COMBO x${S.bestCombo}   ·   RINGS ${S.ring}/12`,
+          W / 2, 430, 23, '#ffd76a', 'center', 800);
+  hudText('PRESS ENTER OR R TO RACE AGAIN', W / 2, 512, 25, '#5cff96', 'center', 900);
 }
 
-// ---------- frame ----------
-function frame(ts) {
-  requestAnimationFrame(frame);
-  const dt = clamp((ts - lastTs) / 1000 || 0.016, 0.001, 0.05);
-  lastTs = ts; tGlobal += dt;
-  if (SHOT) { /* posed scene: gentle idle motion only */ plane.roll += Math.sin(tGlobal * 0.8) * 0.0006; }
-  else step(dt);
-  if (game.mode === 'title') { // slow scenic orbit behind the title
-    plane.heading = Math.sin(tGlobal * 0.07) * 0.5; plane.y = 165 + Math.sin(tGlobal * 0.3) * 9;
-    plane.roll = Math.cos(tGlobal * 0.07) * 0.22;
-  }
-  updateCamera();
+/* ---------------- frame ---------------- */
+function draw() {
+  camX = S.x * 0.60; camY = S.y + 10.5; camZ = S.z - 44;
+  ctx.save();
+  if (S.shake > 0) ctx.translate((hash(S.t * 91) - 0.5) * S.shake,
+                                  (hash(S.t * 57) - 0.5) * S.shake);
+  // gentle world roll against the bank sells the turn
+  ctx.translate(W / 2, H * 0.52); ctx.rotate(-S.bank * 0.16);
+  ctx.translate(-W / 2, -H * 0.52);
   drawSky();
-  drawTerrain();
-  drawRunwayAndHarbour();
-  drawScenery();
+  drawCanyon();
   drawRings();
-  drawSpeedStreaks();
+  // rival ghost ahead
+  const rp = project(S.rivalX, S.rivalY, S.rivalZ);
+  if (rp && rp.dz > 30 && rp.dz < 900) {
+    drawPlane(rp.x, rp.y, clamp(rp.s * 20, 24, 148),
+              Math.sin(S.t * 0.9) * 0.34, RIVAL_PAINT, true);
+    if (rp.dz < 620) hudText('RIVAL', rp.x, rp.y - clamp(rp.s * 20, 24, 148) * 0.95,
+                             15, '#54e0ff', 'center', 900);
+  }
   drawParticles();
-  drawPlane();
-  drawCockpit();
-  drawPanel();
+  ctx.restore();
+  drawSpeedLines();
+  if (S.cam === 'cockpit') drawCockpit();
+  else drawPlane(W / 2 + S.vx * 1.1, H * 0.705 - S.pitch * 16, 160, S.bank * 0.92,
+                 PLAYER_PAINT, false);
+  if (S.flash > 0) { ctx.fillStyle = `rgba(255,70,50,${S.flash * 0.4})`;
+                      ctx.fillRect(0, 0, W, H); }
+  // vignette
+  const vg = ctx.createRadialGradient(W / 2, H / 2, H * 0.42, W / 2, H / 2, H * 0.95);
+  vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(20,4,24,0.42)');
+  ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
+  if (S.mode === 'title') { drawTitle(); return; }
   drawHUD();
-  drawOverlays();
+  if (S.mode === 'pause') {
+    ctx.fillStyle = 'rgba(16,6,24,0.5)'; ctx.fillRect(0, 0, W, H);
+    hudText('PAUSED — P TO RESUME', W / 2, H / 2, 44, '#ffd76a', 'center', 900);
+  }
+  if (S.mode === 'finish') drawFinish();
 }
-poseShot();
-if (!SHOT) say('');
+let last = performance.now();
+function frame(now) {
+  const dt = clamp((now - last) / 1000, 0, 0.05);
+  last = now;
+  if (!S.shot) step(dt); else S.t += 0;   // shot poses stay frozen for capture
+  draw();
+  requestAnimationFrame(frame);
+}
 requestAnimationFrame(frame);
